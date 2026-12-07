@@ -775,14 +775,27 @@ class PurchaseEntryDialog(BaseDialog):
 
         add = ttk.Frame(self, padding=(14, 4))
         add.pack(fill="x")
-        ttk.Label(add, text="採購 SKU").grid(row=0, column=0, sticky="w")
+        self.all_skus = rows
+        ttk.Label(add, text="① 品牌").grid(row=0, column=0, sticky="w")
+        self.brand_var = tk.StringVar()
+        self.brand_cb = ttk.Combobox(add, textvariable=self.brand_var, width=16, state="readonly")
+        self.brand_cb.grid(row=1, column=0, sticky="w")
+        ttk.Label(add, text="② 系列").grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self.series_var = tk.StringVar()
+        self.series_cb = ttk.Combobox(add, textvariable=self.series_var, width=18, state="readonly")
+        self.series_cb.grid(row=1, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(add, text="③ SKU 品項（含庫存）").grid(row=0, column=2, sticky="w", padx=(12, 0))
         self.sku_var = tk.StringVar()
-        self.sku_cb = ttk.Combobox(add, textvariable=self.sku_var, values=sku_values, width=46)
-        self.sku_cb.grid(row=1, column=0, sticky="w")
-        ttk.Label(add, text="數量").grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self.sku_cb = ttk.Combobox(add, textvariable=self.sku_var, width=34, state="readonly")
+        self.sku_cb.grid(row=1, column=2, sticky="w", padx=(12, 0))
+        ttk.Label(add, text="數量").grid(row=0, column=3, sticky="w", padx=(12, 0))
         self.qty_var = tk.StringVar(value="1")
-        ttk.Entry(add, textvariable=self.qty_var, width=8).grid(row=1, column=1, padx=(12, 0))
-        ttk.Button(add, text="加入明細", command=self._add_line).grid(row=1, column=2, padx=10)
+        ttk.Entry(add, textvariable=self.qty_var, width=6).grid(row=1, column=3, padx=(12, 0))
+        ttk.Button(add, text="加入明細", command=self._add_line).grid(row=1, column=4, padx=10)
+
+        self.brand_cb.bind("<<ComboboxSelected>>", lambda e: self._load_series())
+        self.series_cb.bind("<<ComboboxSelected>>", lambda e: self._load_items())
+        self._load_brands()
 
         cols = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 320, "w"),
                 ("qty", "數量", 80, "center")]
@@ -796,6 +809,57 @@ class PurchaseEntryDialog(BaseDialog):
         ttk.Button(bar, text="儲存採購單", command=self._save).pack(side="right", padx=8)
         self.hint = tk.StringVar(value="尚無明細")
         ttk.Label(bar, textvariable=self.hint).pack(side="left", padx=12)
+
+    # ---- 品牌 → 系列 → 品項 ----------------------------------------------
+    def _brands(self):
+        out = []
+        for r in self.all_skus:
+            b = (r.get("brand") or "").strip()
+            label = b if b else "（無品牌）"
+            if label not in out:
+                out.append(label)
+        return sorted(out, key=lambda x: (x == "（無品牌）", x))
+
+    def _load_brands(self):
+        brands = self._brands()
+        self.brand_cb.configure(values=brands)
+        if brands:
+            self.brand_var.set(brands[0])
+        self._load_series()
+
+    def _series_of_brand(self):
+        b = self.brand_var.get()
+        out = []
+        for r in self.all_skus:
+            rb = (r.get("brand") or "").strip() or "（無品牌）"
+            if rb != b:
+                continue
+            ser = (r.get("series") or "").strip() or "（未分類）"
+            if ser not in out:
+                out.append(ser)
+        return sorted(out, key=lambda x: (x == "（未分類）", x))
+
+    def _load_series(self):
+        series = self._series_of_brand()
+        self.series_cb.configure(values=series)
+        self.series_var.set(series[0] if series else "")
+        self._load_items()
+
+    def _load_items(self):
+        b = self.brand_var.get()
+        ser = self.series_var.get()
+        self.sku_map = {}
+        items = []
+        for r in self.all_skus:
+            rb = (r.get("brand") or "").strip() or "（無品牌）"
+            rs = (r.get("series") or "").strip() or "（未分類）"
+            if rb != b or rs != ser:
+                continue
+            label = f"{r['code']}　{r['name']}（庫存 {r['stock']}）"
+            self.sku_map[label] = r
+            items.append(label)
+        self.sku_cb.configure(values=items)
+        self.sku_var.set(items[0] if items else "")
 
     def _refresh(self):
         out = []
