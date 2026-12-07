@@ -120,6 +120,9 @@ class DataTable(ttk.Frame):
         sel = self.tree.selection()
         return self._rows.get(sel[0]) if sel else None
 
+    def row(self, iid):
+        return self._rows.get(iid)
+
     def clear(self):
         self._rows = {}
         self.tree.delete(*self.tree.get_children())
@@ -134,7 +137,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.1.3")
+        self.title("Tangle 庫存／採購管理系統 v1.2.0")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -170,6 +173,7 @@ class MainWindow(tk.Tk):
         imp = tk.Menu(m, tearoff=0)
         imp.add_command(label="匯入初始庫存…", command=lambda: self.act_import("inventory"))
         imp.add_command(label="匯入已安排訂單…", command=lambda: self.act_import_orders("ALLOCATED"))
+        imp.add_command(label="匯入未安排訂單（含預購判斷）…", command=self.act_import_unallocated)
         imp.add_command(label="匯入預購訂單…", command=lambda: self.act_import_orders("PREORDER"))
         imp.add_command(label="匯入採購單（集運單號）…", command=lambda: self.act_import("purchase"))
         imp.add_command(label="匯入盤點…", command=lambda: self.act_import("stocktake"))
@@ -194,11 +198,12 @@ class MainWindow(tk.Tk):
         btns = [
             ("① 匯入初始庫存", lambda: self.act_import("inventory")),
             ("② 匯入已安排訂單", lambda: self.act_import_orders("ALLOCATED")),
-            ("③ 匯入預購訂單", lambda: self.act_import_orders("PREORDER")),
-            ("④ 建立／匯入採購單", lambda: self.act_import("purchase")),
-            ("⑤ 盤點", lambda: self.act_import("stocktake")),
-            ("⑥ 匯入每日出貨表", lambda: self.act_import("shipment")),
-            ("⑦ 匯入到貨表", lambda: self.act_import("arrival")),
+            ("③ 匯入未安排訂單", self.act_import_unallocated),
+            ("④ 匯入預購訂單", lambda: self.act_import_orders("PREORDER")),
+            ("⑤ 建立／匯入採購單", lambda: self.act_import("purchase")),
+            ("⑥ 盤點", lambda: self.act_import("stocktake")),
+            ("⑦ 匯入每日出貨表", lambda: self.act_import("shipment")),
+            ("⑧ 匯入到貨表", lambda: self.act_import("arrival")),
         ]
         for text, cmd in btns:
             b = ttk.Button(bar, text=text, command=cmd)
@@ -322,6 +327,7 @@ class MainWindow(tk.Tk):
         ttk.Button(top, text="編輯 SKU", command=self.act_edit_sku).pack(side="left", padx=6)
         ttk.Button(top, text="移除 SKU", command=self.act_purge_sku).pack(side="left", padx=6)
         ttk.Button(top, text="手動調整庫存", command=self.act_manual_adjust).pack(side="left", padx=6)
+        ttk.Button(top, text="訂單已鎖明細", command=self.act_locked_breakdown).pack(side="left", padx=6)
         self.inv_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.inv_summary, font=f(True)).pack(side="right", padx=8)
 
@@ -344,6 +350,7 @@ class MainWindow(tk.Tk):
             ("need_order", "建議採購", 62, "center"),
         ]
         self.inv_table = DataTable(left, cols, height=24, on_select=self._on_sku_select, show_tree=True)
+        self.inv_table.tree.bind("<Button-1>", self._on_inv_click, add="+")
         self.inv_table.pack(fill="both", expand=True)
         paned.add(left, weight=3)
 
@@ -564,7 +571,7 @@ class MainWindow(tk.Tk):
         ttk.Label(top, text="篩選").pack(side="left")
         self.order_kind_var = tk.StringVar(value="全部")
         cb = ttk.Combobox(top, textvariable=self.order_kind_var, width=12, state="readonly",
-                          values=["全部", "已安排", "預購"])
+                          values=["全部", "已安排", "未安排", "預購", "每日出貨"])
         cb.pack(side="left", padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_orders())
         ttk.Label(top, text="訂單號／SKU").pack(side="left", padx=(10, 0))
@@ -573,9 +580,11 @@ class MainWindow(tk.Tk):
         self.order_search_var.trace_add("write", lambda *_: self.refresh_orders())
         self.order_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.order_summary, font=f(True)).pack(side="right", padx=8)
-        cols = [("order_no", "訂單號", 170, "w"), ("kind_text", "類型", 70, "center"),
-                ("raw_sku", "原始 SKU 字串", 300, "w"), ("name", "對應 SKU", 220, "w"),
-                ("qty", "數量", 60, "center"), ("imported_at", "匯入時間", 140, "center")]
+        cols = [("order_no", "訂單號", 155, "w"), ("kind_text", "類型", 65, "center"),
+                ("raw_sku", "原始 SKU 字串", 230, "w"), ("name", "對應 SKU", 190, "w"),
+                ("qty", "數量", 55, "center"), ("shipped", "已出貨", 55, "center"),
+                ("remaining", "剩餘鎖定", 65, "center"), ("state_text", "狀態", 85, "center"),
+                ("placed_at", "成立時間", 130, "center"), ("due_at", "過期時間", 130, "center")]
         self.order_table = DataTable(self.tab_orders, cols, height=26)
         self.order_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
@@ -596,7 +605,8 @@ class MainWindow(tk.Tk):
             self.order_summary.set(f"每日出貨 {len(rows)} 筆／{sum(r['qty'] for r in rows)} 件"
                                    f"（已依訂單號＋SKU 去重，不重複扣）")
             return
-        kind = {"已安排": "ALLOCATED", "預購": "PREORDER"}.get(self.order_kind_var.get())
+        kind = {"已安排": "ALLOCATED", "未安排": "PENDING",
+                "預購": "PREORDER"}.get(self.order_kind_var.get())
         rows = self.store.order_rows(kind)
         if kw:
             rows = [r for r in rows if kw in r["order_no"].lower() or kw in r["raw_sku"].lower()
@@ -604,11 +614,14 @@ class MainWindow(tk.Tk):
         self.order_table.set_rows([{
             "iid": str(r["id"]), "order_no": r["order_no"], "kind_text": r["kind_text"],
             "raw_sku": r["raw_sku"], "name": r["name"], "qty": r["qty"],
-            "imported_at": r["imported_at"],
+            "shipped": r.get("shipped", 0), "remaining": r.get("remaining", r["qty"]),
+            "state_text": r.get("state_text", ""),
+            "placed_at": r.get("placed_at") or "", "due_at": r.get("due_at") or "",
+            "tags": ("need",) if r["kind"] == "PREORDER" else (),
         } for r in rows])
         st = self.store.stats()
-        self.order_summary.set(f"已安排 {st['orders_allocated']} 筆／預購 {st['orders_preorder']} 筆"
-                               f"（已依訂單號＋SKU 去重）")
+        self.order_summary.set(f"已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}"
+                               f"／預購 {st['orders_preorder']} 筆（訂單已鎖合計 {st['locked_total']} 件）")
 
     # ------------------------------------------------------------ 對照與設定
     def _build_mapping_tab(self):
@@ -730,6 +743,53 @@ class MainWindow(tk.Tk):
         if not path:
             return
         self._import_path(path, "orders", preset_kind=kind)
+
+    def act_import_unallocated(self):
+        """未安排訂單（含預購判斷）：過期時間 − 成立時間 > 3 天 → 預購。"""
+        path = filedialog.askopenfilename(
+            title="選擇未安排訂單 Excel 檔（需含訂單成立時間、訂單過期時間）",
+            filetypes=[("Excel 活頁簿", "*.xlsx *.xlsm"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        try:
+            rep = self.store.import_unallocated(path)
+        except Exception as exc:
+            messagebox.showerror("匯入失敗", str(exc))
+            return
+        self.refresh_all()
+        self.nb.select(self.tab_orders)
+        messagebox.showinfo(
+            "未安排訂單匯入結果",
+            f"新增 {rep['new']} 筆（未安排 {rep['pending']} 筆／預購 {rep['preorder']} 筆）\n"
+            f"重複 {rep['dup']} 筆｜分類更新 {rep['upgraded']} 筆｜略過 {rep['skipped']} 筆\n"
+            f"缺日期無法判斷 {rep['no_date']} 筆（列為未安排）\n\n"
+            f"判斷規則：訂單過期時間 − 訂單成立時間 > {rep['threshold_days']:g} 天 → 預購訂單\n"
+            f"三類訂單都會計入「訂單已鎖」。")
+        self.status_var.set(f"未安排訂單：新增 {rep['new']} 筆（預購 {rep['preorder']}）")
+
+    def act_locked_breakdown(self, iid: str | None = None):
+        row = self.inv_table.selected()
+        if iid:
+            row = self.inv_table.row(iid) or row
+        if not row:
+            messagebox.showinfo("訂單已鎖明細", "請先選一個 SKU。")
+            return
+        from .dialogs import LockBreakdownDialog
+        LockBreakdownDialog(self, self.store, row).show()
+
+    def _on_inv_click(self, event):
+        """點在「訂單已鎖」那一欄時，彈出三類訂單的鎖定明細。"""
+        try:
+            col = self.inv_table.tree.identify_column(event.x)
+            iid = self.inv_table.tree.identify_row(event.y)
+            if not iid or not col or col == "#0":
+                return
+            idx = int(col[1:]) - 1
+            keys = self.inv_table._value_keys
+            if 0 <= idx < len(keys) and keys[idx] == "locked":
+                self.after(60, lambda: self.act_locked_breakdown(iid))
+        except Exception:
+            pass
 
     def _import_path(self, path: str, action: str, preset_kind: str | None):
         try:
@@ -1206,22 +1266,30 @@ class MainWindow(tk.Tk):
             "使用說明",
             "標準作業流程：\n\n"
             "① 匯入初始庫存（品名SKU + 數量）——建立 SKU 列表與起始庫存。\n"
-            "② 匯入已安排訂單——訂單內的 SKU 數量成為「訂單已鎖」（依訂單號＋SKU 去重）。\n"
-            "③ 匯入預購訂單——只計算有品牌商品的需求，並得出需採購數量；新 SKU 會自動加入並抓取圖片連結。\n"
-            "④ 採購單——以集運單號彙總採購的 SKU 與數量，可標記到貨寫入庫存。\n"
-            "⑤ 盤點——每週匯入或手動輸入盤點時間、SKU、實盤數量；盤點數為準，差異保存在「盤點與差異」。\n"
-            "⑥ 每日出貨表——用「訂單號＋SKU」與訂單已鎖比對，相符才實扣現有庫存；\n"
-            "　　同一訂單＋SKU 只扣一次，訂單號或 SKU 不符一律列為錯誤且不扣。\n\n"
+            "② 匯入已安排訂單——這批訂單的 SKU 數量計入「訂單已鎖」。\n"
+            "③ 匯入未安排訂單——含預購判斷：訂單過期時間 − 訂單成立時間 > 3 天＝預購訂單，\n"
+            "　　其餘列為未安排；缺日期者列為未安排並標記。\n"
+            "④ 匯入預購訂單——直接指定為預購（不需要日期欄位）。\n"
+            "　　※ 已安排＋未安排＋預購三類都計入「訂單已鎖」；\n"
+            "　　　在庫存頁點「訂單已鎖」那一欄，會彈出三類各幾件的明細。\n"
+            "⑤ 採購單——以集運單號彙總採購 SKU 與數量；到貨時 +現有庫存、−在途。\n"
+            "⑥ 盤點——匯入盤點時間／SKU／實盤數量，盤點數為準，差異保存在「盤點與差異」。\n"
+            "⑦ 每日出貨表——用「訂單號＋SKU」與三類已鎖訂單比對：\n"
+            "　　相符 → 現有庫存 −實際出貨；該筆鎖定同步解除（剩餘鎖定歸 0）。\n"
+            "　　同一訂單＋SKU 只扣一次；對不上或 SKU 不符一律列為錯誤且不扣。\n"
+            "⑧ 到貨表——集運單號＋SKU 對應採購單，現有庫存 +、在途 −（可分次到貨）。\n\n"
             "現有庫存 = 初始 + 採購到貨 + 盤點差異 ± 手動調整 − 已出貨\n"
-            "訂單已鎖 = 已安排訂單數量 − 已出貨數量\n"
-            "整倉可用 = 現有庫存 − 訂單已鎖\n"
+            "訂單已鎖 = 已安排 + 未安排 + 預購 三類訂單尚未出貨的數量\n"
+            "已出貨 = 每日出貨表實際扣掉的數量（累計）\n"
+            "整倉可用 = 現有庫存 − 訂單已鎖 − 已出貨（保守；寬鬆算法會顯示在明細視窗）\n"
             "建議採購 = max(0, 預購需求 − 整倉可用 − 在途採購)")
+
 
     def act_about(self):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.1.2\n\n"
+            "Tangle 庫存／採購管理系統 v1.2.0\n\n"
             f"資料庫：{self.db_path}\n"
-            f"SKU {st['sku_count']} 筆｜訂單明細 {st['orders_allocated'] + st['orders_preorder']} 筆\n\n"
+            f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")

@@ -98,10 +98,16 @@ def test_inventory_allocated_preorder_flow(store, tmp_path):
     assert ov["金屬-銀"]["init_qty"] == 3
     assert ov["金屬-銀"]["alloc_qty"] == -2
     assert ov["金屬-銀"]["stock"] == 3          # 現有庫存（貨還在倉）
-    assert ov["金屬-銀"]["locked"] == 2         # 訂單已鎖
-    assert ov["金屬-銀"]["available"] == 1      # 整倉可用
+    # 訂單已鎖 = 已安排 2 + 預購 5（三類訂單全部計入）
+    assert ov["金屬-銀"]["locked"] == 7
+    assert ov["金屬-銀"]["locked_allocated"] == 2
+    assert ov["金屬-銀"]["locked_preorder"] == 5
+    # 整倉可用 = 現有庫存 3 − 已鎖 7 − 已出貨 0（寬鬆算法為 3 − 7 = -4）
+    assert ov["金屬-銀"]["available"] == -4
+    assert ov["金屬-銀"]["available_loose"] == -4
     assert ov["金屬-銀"]["preorder_demand"] == 5
-    assert ov["金屬-銀"]["need_order"] == 4
+    # 建議採購 = 預購需求 5 − 整倉可用(-4) − 在途 0 = 9
+    assert ov["金屬-銀"]["need_order"] == 9
     assert ov["舒心-粉"]["preorder_demand"] == 4
     assert ov["舒心-粉"]["need_order"] == 0
 
@@ -256,7 +262,9 @@ def test_shipment_matches_and_deducts(store, tmp_path):
     ov = {r["name"]: r for r in store.overview()}
     assert ov["金屬-銀"]["stock"] == 5       # 10 − 5 已出貨
     assert ov["金屬-銀"]["locked"] == 0      # 出貨後解除鎖定
-    assert ov["金屬-銀"]["available"] == 5   # 可用不受二次扣減
+    # 規格：整倉可用 = 現有 5 − 已鎖 0 − 已出貨 5 = 0；寬鬆算法為 5
+    assert ov["金屬-銀"]["available"] == 0
+    assert ov["金屬-銀"]["available_loose"] == 5
     assert ov["舒心-粉"]["stock"] == 5 and ov["舒心-粉"]["locked"] == 1
 
 
@@ -277,7 +285,7 @@ def test_shipment_unknown_order_rejected(store, tmp_path):
     rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
         ["订单号", "商品SKU", "数量"], ["NOT-EXIST", "tangle-金屬款-銀色", 2]]))
     assert rep["ok"] == 0 and len(rep["errors"]) == 1
-    assert "不在已安排訂單" in rep["errors"][0]["reason"]
+    assert "不在訂單已鎖" in rep["errors"][0]["reason"]
     row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
     assert row["stock"] == 10 and row["shipped"] == 0
 
@@ -433,4 +441,75 @@ def test_shipment_and_arrival_same_day(store, tmp_path):
     assert after["stock"] == before["stock"] - 5 + 8      # 20 − 5 + 8 = 23
     assert after["locked"] == 0                            # 已出貨解除鎖定
     assert after["in_transit"] == 0                        # 到貨清掉在途
-    assert after["available"] == 23
+    # 規格：23 − 已鎖 0 − 已出貨 5 = 18；寬鬆算法 23
+    assert after["available"] == 18
+    assert after["available_loose"] == 23
+
+
+# ---------------------------------------------------------------- 三類訂單鎖定（v1.2.0）
+def test_unallocated_split_preorder_by_days(store, tmp_path):
+    """未安排訂單：過期 − 成立 > 3 天 → 預購；<= 3 天 → 未安排；缺日期 → 未安排（標記）。"""
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 20]]))
+    rep = store.import_unallocated(make_xlsx(tmp_path / "un.xlsx", [
+        ["订单号", "商品SKU", "数量", "订单成立时间", "订单过期时间"],
+        ["U-PRE", "tangle-金屬款-銀色", 2, "2026-12-01 10:00:00", "2026-12-09 10:00:00"],   # 8 天 → 預購
+        ["U-NOW", "tangle-金屬款-銀色", 3, "2026-12-05 10:00:00", "2026-12-07 10:00:00"],   # 2 天 → 未安排
+        ["U-NOD", "tangle-金屬款-銀色", 1, "", ""],                                          # 無日期
+    ]))
+    assert rep["new"] == 3 and rep["preorder"] == 1 and rep["pending"] == 2 and rep["no_date"] == 1
+    kinds = {r["order_no"]: r["kind"] for r in store.order_rows()}
+    assert kinds["U-PRE"] == "PREORDER"
+    assert kinds["U-NOW"] == "PENDING"
+    assert kinds["U-NOD"] == "PENDING"
+
+
+def test_locked_includes_three_kinds_with_breakdown(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 20]]))
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["A1", "tangle-金屬款-銀色", 4]]), "ALLOCATED")
+    store.import_unallocated(make_xlsx(tmp_path / "u.xlsx", [
+        ["订单号", "商品SKU", "数量", "订单成立时间", "订单过期时间"],
+        ["U1", "tangle-金屬款-銀色", 3, "2026-12-01 10:00:00", "2026-12-02 10:00:00"],
+        ["P1", "tangle-金屬款-銀色", 5, "2026-12-01 10:00:00", "2026-12-11 10:00:00"],
+    ]))
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["locked"] == 12                      # 4 + 3 + 5
+    assert row["locked_allocated"] == 4
+    assert row["locked_pending"] == 3
+    assert row["locked_preorder"] == 5
+    assert row["stock"] == 20
+    assert row["available"] == 8                    # 20 − 12 − 0
+    info = store.locked_breakdown(row["id"])
+    assert info["allocated"] == 4 and info["pending"] == 3 and info["preorder"] == 5
+    assert info["total"] == 12 and len(info["lines"]) == 3
+
+
+def test_shipment_clears_lock_and_reduces_both_columns(store, tmp_path):
+    """出貨：現有庫存 −實際、該筆鎖定解除；同訂單其他 SKU 的鎖不受影響。"""
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10], ["舒心-粉", 10]]))
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["O9", "tangle-金屬款-銀色", 4],
+        ["O9", "tangle-8807 舒心-粉色", 2],
+    ]), "ALLOCATED")
+    before = {r["name"]: r for r in store.overview()}
+    assert before["金屬-銀"]["locked"] == 4 and before["舒心-粉"]["locked"] == 2
+
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O9", "tangle-金屬款-銀色", 4]]))
+    assert rep["ok"] == 1 and rep["qty"] == 4
+    after = {r["name"]: r for r in store.overview()}
+
+    assert after["金屬-銀"]["stock"] == 6           # 10 − 4
+    assert after["金屬-銀"]["shipped"] == 4
+    assert after["金屬-銀"]["locked"] == 0          # 該筆鎖定解除
+    assert after["金屬-銀"]["available"] == 2       # 6 − 0 − 4
+    assert after["金屬-銀"]["available_loose"] == 6
+    # 同一張訂單的另一個 SKU 仍鎖著
+    assert after["舒心-粉"]["locked"] == 2
+    assert after["舒心-粉"]["stock"] == 10
+    info = store.locked_breakdown(after["金屬-銀"]["id"])
+    assert info["lines"] == []                      # 已出貨，不再列在鎖定明細

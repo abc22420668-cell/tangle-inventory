@@ -590,3 +590,57 @@ class PasswordDialog(BaseDialog):
             return
         self.result = data
         self.destroy()
+
+
+class LockBreakdownDialog(BaseDialog):
+    """訂單已鎖明細：已安排／未安排／預購各鎖幾件，以及逐筆尚未出貨的訂單。"""
+
+    def __init__(self, master, store, sku_row):
+        from .ui import DataTable
+        from .store import ORDER_KIND_TEXT
+        super().__init__(master, f"訂單已鎖明細 — {sku_row['name']}", "1000x620")
+        self._center()
+        info = store.locked_breakdown(sku_row["id"])
+
+        head = ttk.Frame(self, padding=(12, 10))
+        head.pack(fill="x")
+        ttk.Label(head, text=sku_row["name"], font=("", 13, "bold")).pack(anchor="w")
+        ttk.Label(
+            head, justify="left",
+            text=(f"現有庫存 {sku_row['stock']}　已出貨 {sku_row['shipped']}"
+                  f"　訂單已鎖合計 {info['total']}\n"
+                  f"整倉可用（現有庫存 − 已鎖 − 已出貨）= {sku_row['available']}"
+                  f"　｜寬鬆算法（不重複扣已出貨）= {sku_row.get('available_loose', 0)}"),
+        ).pack(anchor="w", pady=(4, 0))
+
+        cards = ttk.Frame(self, padding=(12, 2))
+        cards.pack(fill="x")
+        for i, (label, val) in enumerate((("已安排訂單", info["allocated"]),
+                                          ("未安排訂單", info["pending"]),
+                                          ("預購訂單", info["preorder"]),
+                                          ("鎖定合計", info["total"]))):
+            box = ttk.Frame(cards, relief="groove", padding=(16, 6))
+            box.grid(row=0, column=i, padx=(0, 10), sticky="w")
+            ttk.Label(box, text=label).pack(anchor="w")
+            ttk.Label(box, text=str(val), font=("", 16, "bold")).pack(anchor="w")
+
+        cols = [("order_no", "訂單號", 165, "w"), ("kind_text", "類型", 70, "center"),
+                ("raw_sku", "原始 SKU", 250, "w"), ("qty", "訂單數量", 70, "center"),
+                ("shipped", "已出貨", 60, "center"), ("locked", "剩餘鎖定", 70, "center"),
+                ("placed_at", "成立時間", 135, "center"), ("due_at", "過期時間", 135, "center")]
+        self.table = DataTable(self, cols, height=14)
+        self.table.pack(fill="both", expand=True, padx=12, pady=8)
+        self.table.set_rows([{
+            "iid": f"{ln['order_no']}|{ln['raw_sku']}",
+            "order_no": ln["order_no"],
+            "kind_text": ORDER_KIND_TEXT.get(ln["kind"], ln["kind"]),
+            "raw_sku": ln["raw_sku"], "qty": ln["qty"], "shipped": ln["shipped"],
+            "locked": ln["locked"], "placed_at": ln["placed_at"], "due_at": ln["due_at"],
+            "tags": ("need",) if ln["kind"] == "PREORDER" else (),
+        } for ln in info["lines"]])
+
+        bar = ttk.Frame(self, padding=(12, 6))
+        bar.pack(fill="x")
+        ttk.Label(bar, text=f"{len(info['lines'])} 筆尚未出貨的訂單明細"
+                             "（黃色＝預購）。已出貨的訂單已自動從鎖定移除。").pack(side="left")
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")

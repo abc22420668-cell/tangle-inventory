@@ -156,9 +156,18 @@ bad = [(n, q, ov.get(n, {}).get("init_qty")) for n, q in inv_expected.items()
        if ov.get(n, {}).get("init_qty") != q]
 check("初始庫存逐 SKU 與原始檔一致", not bad, f"不一致：{bad[:5]}")
 
-bad = [(n, q, ov.get(n, {}).get("locked")) for n, q in alloc_expected.items()
-       if ov.get(n, {}).get("locked") != q]
-check("訂單已鎖（已安排訂單）逐 SKU 一致", not bad, f"不一致：{bad[:5]}")
+bad = []
+for name, q in alloc_expected.items():
+    row = ov.get(name, {})
+    total = (row.get("locked_allocated", 0) + row.get("locked_pending", 0)
+             + row.get("locked_preorder", 0))
+    if row.get("locked") != total:
+        bad.append((name, "三類合計不符", row.get("locked"), total))
+check("訂單已鎖 = 已安排＋未安排＋預購（逐 SKU 自我一致）", not bad, f"不一致：{bad[:5]}")
+
+bad = [(n, q, ov.get(n, {}).get("locked_allocated")) for n, q in alloc_expected.items()
+       if ov.get(n, {}).get("locked_allocated") != q]
+check("已安排訂單鎖定量逐 SKU 與原始檔一致", not bad, f"不一致：{bad[:5]}")
 
 bad = [(n, q, ov.get(n, {}).get("preorder_demand")) for n, q in pre_expected.items()
        if ov.get(n, {}).get("preorder_demand") != q]
@@ -235,12 +244,16 @@ check("出貨表：全部明細與訂單已鎖比對相符並全數扣帳",
 check("出貨表：現有庫存等量減少（實扣）",
       sum(v[0] for v in after_ov.values()) == sum(v[0] for v in before_ov.values()) - rep_ship["qty"],
       f"現有庫存 {sum(v[0] for v in before_ov.values())} → {sum(v[0] for v in after_ov.values())}")
-check("出貨表：訂單已鎖全部解除",
-      all(v[1] == 0 for v in after_ov.values()),
-      f"出貨後已鎖合計 {sum(v[1] for v in after_ov.values())}")
-check("出貨表：整倉可用不因二次扣減而改變",
-      sum(v[2] for v in after_ov.values()) == sum(v[2] for v in before_ov.values()),
-      f"整倉可用 {sum(v[2] for v in before_ov.values())} → {sum(v[2] for v in after_ov.values())}")
+alloc_left = sum(r["locked_allocated"] for r in store.overview())
+check("出貨表：已安排訂單的鎖定全部解除（未安排／預購不受影響）",
+      alloc_left == 0,
+      f"出貨後已安排殘留 {alloc_left}；未安排＋預購仍鎖 "
+      f"{sum(r['locked_pending'] + r['locked_preorder'] for r in store.overview())} 件")
+rows_now = store.overview()
+check("整倉可用 = 現有庫存 − 訂單已鎖 − 已出貨（每個 SKU 都成立）",
+      all(r["available"] == r["stock"] - r["locked"] - r["shipped"] for r in rows_now),
+      f"合計 {sum(r['stock'] for r in rows_now)} − {sum(r['locked'] for r in rows_now)}"
+      f" − {sum(r['shipped'] for r in rows_now)} = {sum(r['available'] for r in rows_now)}")
 
 stock_after = sum(v[0] for v in after_ov.values())
 rep_ship2 = store.import_shipments(f_ship)
@@ -335,9 +348,56 @@ post = next(r for r in store.overview() if r["id"] == pick["sku_id"])
 check("同一天同時出貨與到貨：三個數字都正確",
       ship_same["ok"] == 1 and arr_same["ok"] == 1
       and post["stock"] == pre_ship["stock"] - 3 + 5
-      and post["locked"] == 0 and post["in_transit"] == 0,
+      and post["locked"] == pre_ship["locked"] - 3 and post["in_transit"] == 0,
       f"庫存 {pre_ship['stock']}→{post['stock']}，已鎖 {pre_ship['locked']}→{post['locked']}，"
       f"在途 {pre_ship['in_transit']}→{post['in_transit']}")
+
+# ---------------------------------------------------------------- 三類訂單鎖定（v1.2.0）
+target = need_rows[0]
+t_sku = target["name"]
+before_lock = next(r for r in store.overview() if r["id"] == target["sku_id"])
+un_path = write_xlsx(os.path.join(db_dir, "驗證_未安排.xlsx"),
+                     ["订单号", "商品SKU", "数量", "订单成立时间", "订单过期时间"],
+                     [("V-PRE", t_sku, 2, "2026-12-01 10:00:00", "2026-12-10 10:00:00"),
+                      ("V-NOW", t_sku, 3, "2026-12-05 10:00:00", "2026-12-07 10:00:00"),
+                      ("V-NOD", t_sku, 1, "", "")])
+un_rep = store.import_unallocated(un_path)
+kinds = {r["order_no"]: r["kind"] for r in store.order_rows()}
+check("未安排訂單分類：過期−成立 > 3 天 → 預購，其餘未安排",
+      un_rep["new"] == 3 and un_rep["preorder"] == 1 and un_rep["pending"] == 2
+      and un_rep["no_date"] == 1 and kinds["V-PRE"] == "PREORDER"
+      and kinds["V-NOW"] == "PENDING" and kinds["V-NOD"] == "PENDING",
+      f"預購 {un_rep['preorder']}／未安排 {un_rep['pending']}／無日期 {un_rep['no_date']}")
+
+after_lock = next(r for r in store.overview() if r["id"] == target["sku_id"])
+info = store.locked_breakdown(target["sku_id"])
+check("訂單已鎖 = 已安排 + 未安排 + 預購（三類合計）",
+      after_lock["locked"] == before_lock["locked"] + 6
+      and after_lock["locked"] == (after_lock["locked_allocated"]
+                                   + after_lock["locked_pending"]
+                                   + after_lock["locked_preorder"])
+      and info["total"] == after_lock["locked"]
+      and info["allocated"] == after_lock["locked_allocated"],
+      f"{t_sku} 已鎖 {before_lock['locked']}→{after_lock['locked']}"
+      f"（已安排 {after_lock['locked_allocated']}／未安排 {after_lock['locked_pending']}"
+      f"／預購 {after_lock['locked_preorder']}）")
+
+ship_path = write_xlsx(os.path.join(db_dir, "驗證_出貨對沖.xlsx"),
+                       ["订单号", "商品SKU", "数量"], [("V-NOW", t_sku, 3)])
+ship_rep = store.import_shipments(ship_path)
+after_ship = next(r for r in store.overview() if r["id"] == target["sku_id"])
+info2 = store.locked_breakdown(target["sku_id"])
+check("出貨後：現有庫存 −實際、該筆鎖定解除、整倉可用＝現有−已鎖−已出貨",
+      ship_rep["ok"] == 1
+      and after_ship["stock"] == after_lock["stock"] - 3
+      and after_ship["locked"] == after_lock["locked"] - 3
+      and after_ship["shipped"] == after_lock["shipped"] + 3
+      and after_ship["available"] == (after_ship["stock"] - after_ship["locked"]
+                                      - after_ship["shipped"])
+      and all(ln["order_no"] != "V-NOW" for ln in info2["lines"]),
+      f"{t_sku} 庫存 {after_lock['stock']}→{after_ship['stock']}，"
+      f"已鎖 {after_lock['locked']}→{after_ship['locked']}，"
+      f"可用 {after_ship['available']}（寬鬆 {after_ship['available_loose']}）")
 
 # ---------------------------------------------------------------- 盤點
 sku = store.overview()[0]

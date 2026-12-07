@@ -11,6 +11,8 @@ import os
 from collections import defaultdict
 
 from . import normalize as nz
+from datetime import datetime
+
 from .db import connect, now_str, parse_dt
 from .excelio import parse_int, read_sheet, sha256_file
 from .seed import SEED_ALIASES, SEED_NEW_TANGLE, SEED_NON_TANGLE
@@ -23,8 +25,27 @@ KIND_TEXT = {
     "stocktake": "盤點",
     "shipment": "每日出貨",
 }
-ORDER_KIND_TEXT = {"ALLOCATED": "已安排", "PREORDER": "預購"}
+ORDER_KIND_TEXT = {"ALLOCATED": "已安排", "PENDING": "未安排", "PREORDER": "預購"}
 STATUS_TEXT = {"ORDERED": "已下單未到貨", "RECEIVED": "已到貨"}
+
+def _to_dt(text):
+    """把 Excel／字串日期轉成 datetime；無法解析回傳 None（不猜、不補當下時間）。"""
+    if text is None:
+        return None
+    if isinstance(text, datetime):
+        return text
+    raw = str(text).strip()
+    if not raw:
+        return None
+    raw = raw.replace("T", " ").replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%Y%m%d %H%M%S", "%Y%m%d %H%M", "%Y%m%d", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
 
 AUTO_MATCH_SCORE = 0.995   # 幾乎完全相同才自動認定，其餘留待人工確認
 SUGGEST_SCORE = 0.85       # 待確認建議門檻
@@ -57,6 +78,12 @@ class Store:
             # 舊資料：已標記 RECEIVED 的視為全數到貨
             self.conn.execute("UPDATE purchase SET received_qty=qty WHERE status='RECEIVED'")
             self.conn.commit()
+        ocols = {r["name"] for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if ocols and "placed_at" not in ocols:
+            self.conn.execute("ALTER TABLE orders ADD COLUMN placed_at TEXT")
+        if ocols and "due_at" not in ocols:
+            self.conn.execute("ALTER TABLE orders ADD COLUMN due_at TEXT")
+        self.conn.commit()
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sku)").fetchall()}
         if "brand" not in cols:
             self.conn.execute("ALTER TABLE sku ADD COLUMN brand TEXT NOT NULL DEFAULT 'Tangle'")
@@ -394,19 +421,24 @@ class Store:
 
     # ------------------------------------------------------------ 匯入：訂單
     def import_orders(self, path: str, kind: str) -> dict:
-        """kind: ALLOCATED（已安排，扣庫存）或 PREORDER（預購，算需求）。"""
+        """kind: ALLOCATED（已安排）／PENDING（未安排）／PREORDER（預購）。
+
+        同一「訂單號＋SKU」只保留一筆；若原本是未安排／預購，之後在已安排訂單裡出現，
+        會「升級」成已安排（不會重複計入鎖定量）。
+        """
         kind = kind.upper()
-        assert kind in ("ALLOCATED", "PREORDER")
+        assert kind in ("ALLOCATED", "PENDING", "PREORDER")
         sheet = read_sheet(path)
         cols = sheet["columns"]
         sku_field = "sku" if "sku" in cols else "name"
         if "order_no" not in cols or sku_field not in cols:
             raise ValueError("訂單檔需有「訂單號」與「商品SKU」欄位。")
 
-        batch_kind = "allocated" if kind == "ALLOCATED" else "preorder"
+        batch_kind = {"ALLOCATED": "allocated", "PENDING": "pending", "PREORDER": "preorder"}[kind]
         batch_id = self._new_batch(batch_kind, path, len(sheet["rows"]),
                                    note=ORDER_KIND_TEXT[kind])
         new = dup = bad = 0
+        upgraded = 0
         ignored = 0
         new_skus, auto_matched, dup_samples = [], [], []
         for rec in sheet["rows"]:
@@ -419,13 +451,27 @@ class Store:
             if self.is_ignored(raw_sku):
                 ignored += 1
                 continue
+            placed_at = str(rec.get("placed_at") or "").strip() or None
+            due_at = str(rec.get("due_at") or "").strip() or None
             exists = self.conn.execute(
                 "SELECT id,kind FROM orders WHERE order_no=? AND raw_sku=?", (order_no, raw_sku)
             ).fetchone()
             if exists:
-                dup += 1
-                if len(dup_samples) < 20:
-                    dup_samples.append(f"{order_no} / {raw_sku}")
+                if kind == "ALLOCATED" and exists["kind"] != "ALLOCATED":
+                    # 未安排／預購 → 已安排：升級，不重複計數
+                    self.conn.execute(
+                        "UPDATE orders SET kind='ALLOCATED', placed_at=COALESCE(?,placed_at),"
+                        " due_at=COALESCE(?,due_at) WHERE id=?",
+                        (placed_at, due_at, exists["id"]))
+                    self.conn.execute(
+                        "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                        " SELECT ?,sku_id,'ALLOC',-qty,0,?,order_no,?,? FROM orders WHERE id=?",
+                        (now_str(), order_no, batch_id, raw_sku, now_str(), exists["id"]))
+                    upgraded += 1
+                else:
+                    dup += 1
+                    if len(dup_samples) < 20:
+                        dup_samples.append(f"{order_no} / {raw_sku}")
                 continue
             image = rec.get("image") if "image" in rec else None
             sku_id, status = self.resolve_sku(raw_sku, image)
@@ -434,9 +480,10 @@ class Store:
             elif status == "exact":
                 auto_matched.append(raw_sku)
             self.conn.execute(
-                "INSERT INTO orders(order_no,kind,raw_sku,sku_id,qty,image_url,batch_id,imported_at)"
-                " VALUES(?,?,?,?,?,?,?,?)",
-                (order_no, kind, raw_sku, sku_id, qty, image, batch_id, now_str()),
+                "INSERT INTO orders(order_no,kind,raw_sku,sku_id,qty,image_url,batch_id,"
+                "imported_at,placed_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (order_no, kind, raw_sku, sku_id, qty, image, batch_id, now_str(),
+                 placed_at, due_at),
             )
             if kind == "ALLOCATED":
                 self.conn.execute(
@@ -448,7 +495,86 @@ class Store:
         self.conn.commit()
         self._finish_batch(batch_id, new, dup, bad + ignored)
         return {"batch_id": batch_id, "kind": kind, "new": new, "dup": dup, "skipped": bad,
-                "ignored": ignored,
+                "ignored": ignored, "upgraded": upgraded,
+                "new_skus": new_skus, "auto_matched": auto_matched, "dup_samples": dup_samples,
+                "sheet": sheet}
+
+    def import_unallocated(self, path: str, threshold_days: float = 3.0) -> dict:
+        """未安排訂單（含預購）：出貨期限 − 成立時間 > 門檻天數 → 預購，否則未安排。
+
+        兩個時間欄位都缺 → 一律當「未安排」，並在結果裡標記「無日期」。
+        """
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        sku_field = "sku" if "sku" in cols else "name"
+        if "order_no" not in cols or sku_field not in cols:
+            raise ValueError("未安排訂單檔需有「訂單號」與「商品SKU」欄位。")
+        if "placed_at" not in cols or "due_at" not in cols:
+            raise ValueError(
+                "未安排訂單檔需有「訂單成立時間」與「訂單過期時間」欄位（用來判斷是否預購）。")
+
+        batch_id = self._new_batch("unallocated", path, len(sheet["rows"]),
+                                   note=f"未安排訂單（預購門檻 {threshold_days:g} 天）")
+        new = dup = bad = ignored = upgraded = 0
+        n_pre = n_pending = no_date = 0
+        new_skus, auto_matched, dup_samples = [], [], []
+        for rec in sheet["rows"]:
+            order_no = str(rec.get("order_no") or "").strip()
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            qty = parse_int(rec.get("qty"), default=1)
+            if not order_no or not raw_sku or not qty:
+                bad += 1
+                continue
+            if self.is_ignored(raw_sku):
+                ignored += 1
+                continue
+            placed_at = str(rec.get("placed_at") or "").strip() or None
+            due_at = str(rec.get("due_at") or "").strip() or None
+            kind = "PENDING"
+            span_days = None
+            p, d = _to_dt(placed_at), _to_dt(due_at)
+            if p and d:
+                span_days = (d - p).total_seconds() / 86400.0
+                if span_days > threshold_days:
+                    kind = "PREORDER"
+            else:
+                no_date += 1
+            exists = self.conn.execute(
+                "SELECT id,kind FROM orders WHERE order_no=? AND raw_sku=?", (order_no, raw_sku)
+            ).fetchone()
+            if exists:
+                if exists["kind"] != kind and exists["kind"] != "ALLOCATED":
+                    self.conn.execute(
+                        "UPDATE orders SET kind=?, placed_at=COALESCE(?,placed_at),"
+                        " due_at=COALESCE(?,due_at) WHERE id=?", (kind, placed_at, due_at, exists["id"]))
+                    upgraded += 1
+                else:
+                    dup += 1
+                    if len(dup_samples) < 20:
+                        dup_samples.append(f"{order_no} / {raw_sku}")
+                continue
+            image = rec.get("image") if "image" in rec else None
+            sku_id, status = self.resolve_sku(raw_sku, image)
+            if status == "auto_new":
+                new_skus.append(raw_sku)
+            elif status == "exact":
+                auto_matched.append(raw_sku)
+            self.conn.execute(
+                "INSERT INTO orders(order_no,kind,raw_sku,sku_id,qty,image_url,batch_id,"
+                "imported_at,placed_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (order_no, kind, raw_sku, sku_id, qty, image, batch_id, now_str(),
+                 placed_at, due_at),
+            )
+            new += 1
+            if kind == "PREORDER":
+                n_pre += 1
+            else:
+                n_pending += 1
+        self.conn.commit()
+        self._finish_batch(batch_id, new, dup, bad + ignored)
+        return {"batch_id": batch_id, "new": new, "dup": dup, "skipped": bad, "ignored": ignored,
+                "upgraded": upgraded, "pending": n_pending, "preorder": n_pre,
+                "no_date": no_date, "threshold_days": threshold_days,
                 "new_skus": new_skus, "auto_matched": auto_matched, "dup_samples": dup_samples,
                 "sheet": sheet}
 
@@ -488,9 +614,10 @@ class Store:
 
             sku_id, _status = self.resolve_sku(raw_sku, auto_create=False)
             lines = self.conn.execute(
-                "SELECT * FROM orders WHERE order_no=? AND kind='ALLOCATED'", (order_no,)).fetchall()
+                "SELECT * FROM orders WHERE order_no=?"
+                " AND kind IN ('ALLOCATED','PENDING','PREORDER')", (order_no,)).fetchall()
             if not lines:
-                errors.append({**item, "reason": "訂單號不在已安排訂單（訂單已鎖）中"})
+                errors.append({**item, "reason": "訂單號不在訂單已鎖（已安排／未安排／預購）中"})
                 continue
             if sku_id is None:
                 errors.append({**item, "reason": "SKU 無法對應到系統 SKU"})
@@ -843,18 +970,56 @@ class Store:
 
     def _allocated_and_shipped(self):
         # 訂單已鎖：逐筆訂單明細計算「還沒出貨的數量」，超出的明細不會吃掉別張訂單的鎖定
-        locked = {r["sku_id"]: int(r["locked"] or 0) for r in self.conn.execute(
-            "SELECT o.sku_id,"
+        # 已安排（ALLOCATED）＋未安排（PENDING）＋預購（PREORDER）三種都算鎖定。
+        locked: dict[int, int] = {}
+        self._locked_by_kind: dict[int, dict[str, int]] = {}
+        rows = self.conn.execute(
+            "SELECT o.sku_id, o.kind,"
             " SUM(CASE WHEN o.qty - COALESCE(sh.q,0) > 0 THEN o.qty - COALESCE(sh.q,0) ELSE 0 END)"
             " AS locked"
             " FROM orders o"
             " LEFT JOIN (SELECT order_no, sku_id, SUM(qty) q FROM shipment"
             "            GROUP BY order_no, sku_id) sh"
             "   ON sh.order_no=o.order_no AND sh.sku_id=o.sku_id"
-            " WHERE o.kind='ALLOCATED' GROUP BY o.sku_id")}
+            " WHERE o.kind IN ('ALLOCATED','PENDING','PREORDER')"
+            " GROUP BY o.sku_id, o.kind").fetchall()
+        for r in rows:
+            sid = r["sku_id"]
+            q = int(r["locked"] or 0)
+            locked[sid] = locked.get(sid, 0) + q
+            self._locked_by_kind.setdefault(sid, {})[r["kind"]] = q
         ship = {r["sku_id"]: int(r["q"] or 0) for r in self.conn.execute(
             "SELECT sku_id, SUM(qty) q FROM shipment GROUP BY sku_id")}
         return locked, ship
+
+    def locked_breakdown(self, sku_id: int) -> dict:
+        """單一 SKU 的鎖定明細：已安排／未安排／預購各幾件、以及對應訂單清單。"""
+        if not hasattr(self, "_locked_by_kind"):
+            self._allocated_and_shipped()
+        parts = self._locked_by_kind.get(sku_id, {})
+        rows = self.conn.execute(
+            "SELECT o.order_no, o.kind, o.qty, o.raw_sku, o.placed_at, o.due_at,"
+            " COALESCE(sh.q,0) AS shipped"
+            " FROM orders o"
+            " LEFT JOIN (SELECT order_no, sku_id, SUM(qty) q FROM shipment"
+            "            GROUP BY order_no, sku_id) sh"
+            "   ON sh.order_no=o.order_no AND sh.sku_id=o.sku_id"
+            " WHERE o.sku_id=? AND o.kind IN ('ALLOCATED','PENDING','PREORDER')"
+            " ORDER BY o.kind, o.order_no", (sku_id,)).fetchall()
+        lines = []
+        for r in rows:
+            rest = int(r["qty"] or 0) - int(r["shipped"] or 0)
+            if rest <= 0:
+                continue
+            lines.append({"order_no": r["order_no"], "kind": r["kind"], "raw_sku": r["raw_sku"],
+                          "qty": int(r["qty"] or 0), "shipped": int(r["shipped"] or 0),
+                          "locked": rest, "placed_at": r["placed_at"] or "",
+                          "due_at": r["due_at"] or ""})
+        return {"allocated": int(parts.get("ALLOCATED", 0)),
+                "pending": int(parts.get("PENDING", 0)),
+                "preorder": int(parts.get("PREORDER", 0)),
+                "total": sum(int(v) for v in parts.values()),
+                "lines": lines}
 
     def overview(self) -> list[dict]:
         sums = self._ledger_sums()
@@ -870,11 +1035,16 @@ class Store:
                          + agg.get("stocktake_adj", 0) + agg.get("adjust", 0)
                          + agg.get("shipped", 0))
             locked = locked_map.get(sid, 0)
-            available = stock_now - locked
+            shipped_q = int(shipped.get(sid, 0))
+            # 寬鬆算法：現有庫存已經扣過已出貨，不再重複扣
+            available_loose = stock_now - locked
+            # 規格算法（你指定的）：整倉可用 = 現有庫存 − 訂單已鎖 − 已出貨
+            available = stock_now - locked - shipped_q
             dem = demand.get(sid, {})
             brand = (s["brand"] if "brand" in s.keys() else "") or ""
             need = (max(0, dem.get("demand", 0) - available - transit.get(sid, 0))
                     if brand else 0)
+            parts = getattr(self, "_locked_by_kind", {}).get(sid, {})
             out.append({
                 "id": sid, "code": s["code"], "name": s["name"], "series": s["series"] or "",
                 "brand": brand, "is_tangle": bool(brand), "image_url": s["image_url"],
@@ -883,8 +1053,12 @@ class Store:
                 "alloc_qty": agg.get("alloc_qty", 0),
                 "purchase_in": agg.get("purchase_in", 0),
                 "stocktake_adj": agg.get("stocktake_adj", 0), "adjust": agg.get("adjust", 0),
-                "shipped": shipped.get(sid, 0),
+                "shipped": shipped_q,
                 "stock": stock_now, "locked": locked, "available": available,
+                "available_loose": available_loose,
+                "locked_allocated": int(parts.get("ALLOCATED", 0)),
+                "locked_pending": int(parts.get("PENDING", 0)),
+                "locked_preorder": int(parts.get("PREORDER", 0)),
                 "preorder_demand": dem.get("demand", 0),
                 "order_count": dem.get("order_count", 0), "in_transit": transit.get(sid, 0),
                 "need_order": need,
@@ -902,7 +1076,10 @@ class Store:
                  "order_count": r["order_count"], "sku_id": r["id"]} for r in rows]
 
     def order_rows(self, kind: str | None = None, limit: int = 5000):
-        sql = ("SELECT o.*, s.code, s.name FROM orders o JOIN sku s ON s.id=o.sku_id")
+        sql = ("SELECT o.*, s.code, s.name,"
+               " COALESCE((SELECT SUM(sh.qty) FROM shipment sh"
+               "           WHERE sh.order_no=o.order_no AND sh.sku_id=o.sku_id),0) AS shipped"
+               " FROM orders o JOIN sku s ON s.id=o.sku_id")
         args: list = []
         if kind:
             sql += " WHERE o.kind=?"
@@ -913,6 +1090,8 @@ class Store:
         for r in self.conn.execute(sql, args).fetchall():
             d = dict(r)
             d["kind_text"] = ORDER_KIND_TEXT.get(r["kind"], r["kind"])
+            d["remaining"] = max(0, int(d["qty"] or 0) - int(d.get("shipped") or 0))
+            d["state_text"] = "已解除鎖定" if d["remaining"] <= 0 else "鎖定中"
             out.append(d)
         return out
 
@@ -952,6 +1131,9 @@ class Store:
                 "SELECT COUNT(*) c FROM orders WHERE kind='ALLOCATED'").fetchone()["c"],
             "orders_preorder": self.conn.execute(
                 "SELECT COUNT(*) c FROM orders WHERE kind='PREORDER'").fetchone()["c"],
+            "orders_pending": self.conn.execute(
+                "SELECT COUNT(*) c FROM orders WHERE kind='PENDING'").fetchone()["c"],
+            "available_loose_total": sum(r["available_loose"] for r in ov),
             "in_transit_total": sum(r["in_transit"] for r in ov),
         }
 
