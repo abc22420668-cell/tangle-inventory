@@ -615,16 +615,16 @@ class LockBreakdownDialog(BaseDialog):
             head, justify="left",
             text=(f"現有庫存 {sku_row['stock']}　已出貨 {sku_row['shipped']}"
                   f"　訂單已鎖合計 {info['total']}\n"
-                  f"整倉可用（現有庫存 − 已鎖 − 已出貨）= {sku_row['available']}　｜"
-                  f"預購需求（預購的鎖定量）= {sku_row.get('preorder_demand', 0)}"),
+                  f"整倉可用（現有庫存 − 已安排+未安排 − 已出貨）"
+                  f"= {sku_row['available']}　｜預購需求 = {sku_row.get('preorder_demand', 0)}"),
         ).pack(anchor="w", pady=(4, 0))
 
         cards = ttk.Frame(self, padding=(12, 2))
         cards.pack(fill="x")
-        for i, (label, val) in enumerate((("已安排訂單（計入已鎖）", info["allocated"]),
-                                          ("未安排訂單（計入已鎖）", info["pending"]),
-                                          ("訂單已鎖合計", info["allocated"] + info["pending"]),
-                                          ("預購需求（不計入已鎖）", info["preorder"]))):
+        for i, (label, val) in enumerate((("已安排訂單", info["allocated"]),
+                                          ("未安排訂單", info["pending"]),
+                                          ("預購訂單", info["preorder"]),
+                                          ("訂單已鎖合計", info["total"]))):
             box = ttk.Frame(cards, relief="groove", padding=(16, 6))
             box.grid(row=0, column=i, padx=(0, 10), sticky="w")
             ttk.Label(box, text=label).pack(anchor="w")

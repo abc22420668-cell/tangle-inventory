@@ -482,6 +482,7 @@ def test_locked_includes_three_kinds_with_breakdown(store, tmp_path):
     ]))
     row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
     assert row["locked"] == 7                       # 已安排 4 + 未安排 3（預購不含）
+    assert row["locked_all"] == 12                  # 畫面「訂單已鎖」欄＝三類總和
     assert row["preorder_demand"] == 5
     assert row["locked_allocated"] == 4
     assert row["locked_pending"] == 3

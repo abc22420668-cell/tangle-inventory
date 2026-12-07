@@ -1087,10 +1087,12 @@ class Store:
             locked = locked_map.get(sid, 0)
             shipped_q = int(shipped.get(sid, 0))                 # 歷史累計出貨
             shipped_pending_q = int(shipped_pending.get(sid, 0))  # 自上次歸零後（還要扣的）
+            preorder_q = int(preorder_map.get(sid, 0))
+            # 「訂單已鎖」欄顯示三類總和（已安排＋未安排＋預購）
+            locked_all = locked + preorder_q
             # 整倉可用 = 現有庫存 − 訂單已鎖（已安排＋未安排）− 已出貨
             available = stock_now - locked - shipped_pending_q
             available_loose = available
-            preorder_q = int(preorder_map.get(sid, 0))
             dem = demand.get(sid, {})
             brand = (s["brand"] if "brand" in s.keys() else "") or ""
             need = (max(0, dem.get("demand", 0) - available - transit.get(sid, 0))
@@ -1105,7 +1107,8 @@ class Store:
                 "purchase_in": agg.get("purchase_in", 0),
                 "stocktake_adj": agg.get("stocktake_adj", 0), "adjust": agg.get("adjust", 0),
                 "shipped": shipped_q, "shipped_pending": shipped_pending_q,
-                "stock": stock_now, "locked": locked, "available": available,
+                "stock": stock_now, "locked": locked, "locked_all": locked_all,
+                "available": available,
                 "available_loose": available_loose,
                 "locked_allocated": int(parts.get("ALLOCATED", 0)),
                 "locked_pending": int(parts.get("PENDING", 0)),
@@ -1174,6 +1177,7 @@ class Store:
             "tangle_count": sum(1 for r in ov if r["is_tangle"]),
             "stock_total": sum(r["stock"] for r in ov),
             "locked_total": sum(r["locked"] for r in ov),
+            "locked_all_total": sum(r["locked_all"] for r in ov),
             "available_total": sum(r["available"] for r in ov),
             "shipped_total": sum(r["shipped"] for r in ov),
             "demand_total": sum(r["preorder_demand"] for r in ov),

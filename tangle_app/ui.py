@@ -137,7 +137,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.3.0")
+        self.title("Tangle 庫存／採購管理系統 v1.3.1")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -386,8 +386,11 @@ class MainWindow(tk.Tk):
                 f"品牌：{row['brand'] or '（無）'}",
             f"初始 {row['init_qty']}｜到貨 {row['purchase_in']}｜盤點調整 {row['stocktake_adj']:+d}"
             f"｜已出貨 {row['shipped']}",
-            f"現有庫存：{row['stock']}　訂單已鎖(已安排+未安排)：{row['locked']}"
-            f"　整倉可用：{row['available']}",
+            f"訂單已鎖：{row['locked']}（已安排＋未安排＋預購）",
+            f"　└ 已安排 {row['locked_allocated']}＋未安排 {row['locked_pending']}"
+            f"＋預購 {row['locked_preorder']}",
+            f"現有庫存：{row['stock']}　整倉可用：{row['available']}"
+            f"（算法：庫存 − 已安排+未安排 {row['locked_formula']} − 已出貨 {row['shipped']}）",
             f"已出貨（未歸零）：{row['shipped']}　累計出貨：{row.get('shipped_cum', 0)}",
             f"預購需求：{row['preorder_demand']}　在途採購：{row['in_transit']}"
             f"　建議採購：{row['need_order']}",
@@ -438,7 +441,8 @@ class MainWindow(tk.Tk):
                 "init_qty": r["init_qty"], "purchase_in": r["purchase_in"],
                 "stocktake_adj": r["stocktake_adj"], "shipped": r["shipped_pending"],
                 "shipped_cum": r["shipped"],
-                "stock": r["stock"], "locked": r["locked"], "available": r["available"],
+                "stock": r["stock"], "locked": r["locked_all"],
+                "locked_formula": r["locked"], "available": r["available"],
                 "preorder_demand": r["preorder_demand"],
                 "in_transit": r["in_transit"], "need_order": r["need_order"],
                 "image_url": r["image_url"], "note": r["note"], "tags": tuple(tags),
@@ -1282,7 +1286,8 @@ class MainWindow(tk.Tk):
             "　　同一訂單＋SKU 只扣一次；對不上或 SKU 不符一律列為錯誤且不扣。\n"
             "⑧ 到貨表——集運單號＋SKU 對應採購單，現有庫存 +、在途 −（可分次到貨）。\n\n"
             "現有庫存 = 初始 + 採購到貨 + 盤點差異 ± 手動調整 − 已出貨\n"
-            "訂單已鎖 = 已安排 + 未安排（未出貨的數量）；預購另計為「預購需求」\n"
+            "訂單已鎖（畫面欄位）= 已安排 + 未安排 + 預購 的總和\n"
+            "　　整倉可用只扣「已安排 + 未安排」，預購另以「預購需求」計算建議採購\n"
             "預購需求 = 預購訂單尚未出貨的數量\n"
             "已出貨 = 每日出貨表實際扣掉的數量（累計）\n"
             "整倉可用 = 現有庫存 − 訂單已鎖 − 已出貨\n"
@@ -1294,7 +1299,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.3.0\n\n"
+            "Tangle 庫存／採購管理系統 v1.3.1\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")
