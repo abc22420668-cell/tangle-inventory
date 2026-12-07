@@ -429,9 +429,11 @@ class ShipmentResultDialog(BaseDialog):
                 f"\n超出採購量（仍照收）：{len(arr.get('overs', []))} 筆")
         ttk.Label(
             head, justify="left", font=("", 10, "bold"),
-            text=(f"比對相符並已扣庫存：{rep['ok']} 筆／{rep['qty']} 件\n"
+            text=(f"已扣現有庫存：{rep['ok']} 筆／{rep['qty']} 件（已出貨計數歸零）\n"
+                  f"其中對上鎖定並解除：{rep.get('matched', rep['ok'])} 筆\n"
+                  f"未匹配（照扣，訂單不在未出貨清單）：{len(rep.get('unmatched', []))} 筆\n"
                   f"重複（已扣過，未再扣）：{rep['dup']} 筆\n"
-                  f"錯誤（未扣庫存）：{len(rep['errors'])} 筆\n"
+                  f"略過（非 Tangle／無法對應）：{len(rep['errors'])} 筆\n"
                   f"超出鎖定量（仍照扣，已標記）：{len(rep['overs'])} 筆" + extra),
         ).pack(anchor="w")
 
@@ -453,6 +455,10 @@ class ShipmentResultDialog(BaseDialog):
         for d in rep["duplicates"]:
             tree.insert("", "end", values=("重複（未扣）", d["order_no"], d["raw_sku"],
                                            d["qty"], d["reason"]), tags=("dup",))
+        for u in rep.get("unmatched", []):
+            tree.insert("", "end", values=("出貨·未匹配(照扣)", u.get("order_no", ""),
+                                           u.get("raw_sku", ""), u.get("qty", ""),
+                                           u.get("reason", "")), tags=("over",))
         if arr:
             for o in arr.get("overs", []):
                 tree.insert("", "end", values=("到貨·超出採購量", o.get("consolidation_no", ""),
@@ -609,16 +615,16 @@ class LockBreakdownDialog(BaseDialog):
             head, justify="left",
             text=(f"現有庫存 {sku_row['stock']}　已出貨 {sku_row['shipped']}"
                   f"　訂單已鎖合計 {info['total']}\n"
-                  f"整倉可用（現有庫存 − 已鎖 − 已出貨）= {sku_row['available']}"
-                  f"　｜寬鬆算法（不重複扣已出貨）= {sku_row.get('available_loose', 0)}"),
+                  f"整倉可用（現有庫存 − 已鎖 − 已出貨）= {sku_row['available']}　｜"
+                  f"預購需求（預購的鎖定量）= {sku_row.get('preorder_demand', 0)}"),
         ).pack(anchor="w", pady=(4, 0))
 
         cards = ttk.Frame(self, padding=(12, 2))
         cards.pack(fill="x")
-        for i, (label, val) in enumerate((("已安排訂單", info["allocated"]),
-                                          ("未安排訂單", info["pending"]),
-                                          ("預購訂單", info["preorder"]),
-                                          ("鎖定合計", info["total"]))):
+        for i, (label, val) in enumerate((("已安排訂單（計入已鎖）", info["allocated"]),
+                                          ("未安排訂單（計入已鎖）", info["pending"]),
+                                          ("訂單已鎖合計", info["allocated"] + info["pending"]),
+                                          ("預購需求（不計入已鎖）", info["preorder"]))):
             box = ttk.Frame(cards, relief="groove", padding=(16, 6))
             box.grid(row=0, column=i, padx=(0, 10), sticky="w")
             ttk.Label(box, text=label).pack(anchor="w")

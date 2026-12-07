@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS alias (
 );
 CREATE INDEX IF NOT EXISTS idx_alias_norm ON alias(norm_raw);
 
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT
+);
+
 CREATE TABLE IF NOT EXISTS batch (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,      -- inventory / allocated / preorder / purchase / stocktake
