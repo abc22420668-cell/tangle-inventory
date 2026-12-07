@@ -84,6 +84,12 @@ class Store:
         if ocols and "due_at" not in ocols:
             self.conn.execute("ALTER TABLE orders ADD COLUMN due_at TEXT")
         self.conn.commit()
+        # 一次性：v1.3.0 之前已匯入的出貨都已反映在現有庫存 → 把「已出貨」計數歸零起點設在最後一筆
+        if self.get_meta("shipped_reset_id") is None:
+            last = self.conn.execute(
+                "SELECT COALESCE(MAX(id),0) m FROM shipment").fetchone()["m"]
+            self.set_meta("shipped_reset_id", str(last))
+            self.set_meta("shipped_reset_at", now_str())
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sku)").fetchall()}
         if "brand" not in cols:
             self.conn.execute("ALTER TABLE sku ADD COLUMN brand TEXT NOT NULL DEFAULT 'Tangle'")
