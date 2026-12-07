@@ -271,7 +271,18 @@ class CloudSync:
             if os.path.exists(p):
                 self._safe_remove(p)
         self._safe_remove(self.store.db_path)
-        os.replace(tmp, self.store.db_path)
+        last = None
+        for _ in range(10):
+            try:
+                os.replace(tmp, self.store.db_path)
+                last = None
+                break
+            except PermissionError as exc:  # Windows 檔案暫時被鎖
+                last = exc
+                time.sleep(0.3)
+        if last is not None:
+            self._safe_remove(tmp)
+            raise CloudError(f"無法取代本機資料庫（可能被其他程式或防毒鎖住）：{last}")
         self.store.reopen()
 
     def _fingerprint(self) -> str:
@@ -375,6 +386,9 @@ class CloudSync:
         except CloudError as exc:
             self.last_error = str(exc)
             return {"action": "error", "reason": str(exc), "sha": remote_sha}
+        except Exception as exc:  # 檔案被其他程式鎖住等系統性錯誤
+            self.last_error = f"套用遠端資料庫失敗：{exc}"
+            return {"action": "error", "reason": self.last_error, "sha": remote_sha}
         self.cfg["last_sha"] = remote_sha
         self.cfg["local_fp"] = self._fingerprint()
         self.save_config(last_sha=remote_sha, local_fp=self.cfg["local_fp"])
@@ -430,12 +444,12 @@ class CloudSync:
         out = {}
         try:
             out["pull"] = self.pull()
-        except CloudError as exc:
+        except Exception as exc:
             self.last_error = str(exc)
             out["pull"] = {"action": "error", "reason": str(exc)}
         try:
             out["lock"] = self.acquire_lock()
-        except CloudError as exc:
+        except Exception as exc:
             self.last_error = str(exc)
             out["lock"] = False
         return out

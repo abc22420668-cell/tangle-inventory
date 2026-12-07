@@ -152,7 +152,10 @@ def parse_dt(value) -> str:
 
 def connect(path: str) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    conn = sqlite3.connect(path)
+    # check_same_thread=False：雲端同步在背景執行緒進行時會用到同一個連線。
+    # SQLite 以 serialized 模式（threadsafety=3）編譯，單一連線可跨執行緒使用；
+    # 這裡只有「啟動時套用遠端資料庫」與「上傳前快照」會跨執行緒，且都在使用者操作之前。
+    conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)

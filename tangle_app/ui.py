@@ -152,7 +152,8 @@ class MainWindow(tk.Tk):
         self._build_status()
         self.cloud = CloudSync(self.store, os.path.join(
             os.path.dirname(os.path.abspath(db_path)) or ".", "cloud.json"))
-        self._mutated()
+        self.refresh_all()          # 啟動時只讀本機，不上傳
+        self._refresh_cloud_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(400, self._startup_sync)
         self.start_image_prefetch()
@@ -1029,6 +1030,13 @@ class MainWindow(tk.Tk):
         path, blob = keyblob.find_blob()
         if not blob:
             return False
+        auto_pwd = os.environ.get("TANGLE_SYNC_PASSWORD")
+        if auto_pwd:  # 供 IT 批次部署／自動化測試使用，不跳過驗證
+            try:
+                data = keyblob.open_blob(blob, auto_pwd)
+                return self._apply_cloud_credentials(data, source=path)
+            except Exception:
+                pass
         retry = False
         while True:
             res = PasswordDialog(self, blob, retry=retry).show()
