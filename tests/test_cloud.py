@@ -218,3 +218,32 @@ def test_rejects_non_database_remote(gh, sync_factory):
     assert rep["action"] == "error" or rep.get("reason")
     # 本機資料庫仍可用
     assert a.store.overview() is not None
+
+
+# ---------------------------------------------------------------- 共用密碼（sync.key）
+def test_keyblob_roundtrip_and_wrong_password():
+    from tangle_app import keyblob
+    blob = keyblob.make_blob("acme/tangle-inventory-data", "main", "ghp_example", "SharedPass!2345")
+    assert blob["payload"] and "ghp_example" not in json.dumps(blob)   # 明文不得出現
+    ok = keyblob.open_blob(blob, "SharedPass!2345")
+    assert ok["repo"] == "acme/tangle-inventory-data" and ok["token"] == "ghp_example"
+    with pytest.raises(keyblob.KeyError_):
+        keyblob.open_blob(blob, "wrong-password")
+
+
+def test_keyblob_rejects_tampered_or_short():
+    from tangle_app import keyblob
+    with pytest.raises(ValueError):
+        keyblob.make_blob("a/b", "main", "t", "1234")      # 太短的密碼
+    blob = keyblob.make_blob("a/b", "main", "t", "LongEnoughPass")
+    blob["payload"] = blob["payload"][:-4] + "AAAA"
+    with pytest.raises(keyblob.KeyError_):
+        keyblob.open_blob(blob, "LongEnoughPass")
+
+
+def test_keyblob_file_roundtrip(tmp_path):
+    from tangle_app import keyblob
+    p = tmp_path / "sync.key"
+    keyblob.save_blob(str(p), keyblob.make_blob("a/b", "main", "tok", "Passw0rdLong"))
+    blob = keyblob.load_blob(str(p))
+    assert keyblob.open_blob(blob, "Passw0rdLong")["token"] == "tok"

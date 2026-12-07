@@ -489,3 +489,56 @@ class CloudSettingsDialog(BaseDialog):
                        "branch": self.branch_var.get().strip() or "main",
                        "token": self.token_var.get().strip()}
         self.destroy()
+
+
+class PasswordDialog(BaseDialog):
+    """第一次使用（或換密碼後）解鎖雲端同步。"""
+
+    def __init__(self, master, blob: dict, retry: bool = False):
+        super().__init__(master, "啟用雲端同步", "560x300")
+        self.blob = blob
+        self.result = None
+        pad = {"padx": 16, "pady": 8}
+        ttk.Label(self, text="Tangle 庫存／採購管理系統", font=("", 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Label(
+            self, justify="left", wraplength=500,
+            text=("第一次使用需要輸入公司共用密碼，才能連上雲端資料庫。\n"
+                  "（只要輸入一次，之後開啟程式會自動同步）"),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=16)
+
+        ttk.Label(self, text="共用密碼").grid(row=2, column=0, sticky="w", **pad)
+        self.pwd_var = tk.StringVar()
+        self.entry = ttk.Entry(self, textvariable=self.pwd_var, show="•", width=34)
+        self.entry.grid(row=2, column=1, sticky="w", **pad)
+        self.entry.focus_set()
+
+        self.show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="顯示密碼", variable=self.show_var,
+                        command=lambda: self.entry.configure(show="" if self.show_var.get() else "•")
+                        ).grid(row=3, column=1, sticky="w", padx=16)
+
+        self.msg_var = tk.StringVar(value="密碼錯誤，請再試一次" if retry else "")
+        ttk.Label(self, textvariable=self.msg_var, foreground="#C00000").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(6, 0))
+
+        bar = ttk.Frame(self)
+        bar.grid(row=5, column=0, columnspan=2, pady=14)
+        ttk.Button(bar, text="結束程式", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="確定", command=self._ok).pack(side="right", padx=8)
+        self.bind("<Return>", lambda e: self._ok())
+
+    def _ok(self):
+        from .keyblob import KeyError_, open_blob
+        pwd = self.pwd_var.get()
+        if not pwd:
+            self.msg_var.set("請輸入密碼")
+            return
+        try:
+            data = open_blob(self.blob, pwd)
+        except KeyError_ as exc:
+            self.msg_var.set(str(exc))
+            self.pwd_var.set("")
+            return
+        self.result = data
+        self.destroy()

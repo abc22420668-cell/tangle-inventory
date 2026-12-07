@@ -126,8 +126,11 @@ Windows 桌面程式（Python + Tkinter），繁體中文介面。用你自己�
 
 完整設定、發 token、還原資料與上線檢查清單：**[docs/多辦公室與雲端同步.md](docs/多辦公室與雲端同步.md)**
 
-快速設定：選單「設定 → 雲端同步設定」→ 填 `帳號/tangle-inventory-data`、分支 `main`、fine-grained PAT
-（Contents: Read and write）→「測試連線」→ 儲存。
+**員工端（免 GitHub 帳號）**：解壓縮後第一次開啟會跳出「輸入公司共用密碼」，輸入一次即可；
+之後每次開程式都自動同步，不需要再輸入。
+
+**管理員端**：`python scripts\setup_sync.py` 會把「只能讀寫資料庫 repo 的 fine-grained PAT」
+用共用密碼加密成 `sync.key`，連同程式一起發佈（見 docs/多辦公室與雲端同步.md）。
 
 ## 九、開發與重建
 

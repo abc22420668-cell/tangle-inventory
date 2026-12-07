@@ -18,8 +18,9 @@ artifacts/*.db-shm
 artifacts/
 *.enc
 
-# 雲端同步設定（含 token）
+# 雲端同步設定與內嵌憑證（含 token，只在 Release 內發佈）
 cloud.json
+sync.key
 
 # 暫存
 scratch/

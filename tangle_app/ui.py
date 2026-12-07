@@ -12,8 +12,9 @@ from PIL import Image, ImageTk
 
 from . import excelio
 from .db import now_str
+from . import keyblob
 from .cloud import CloudSync
-from .dialogs import (CloudSettingsDialog, ImportPreviewDialog, PurchaseDialog,
+from .dialogs import (CloudSettingsDialog, ImportPreviewDialog, PasswordDialog, PurchaseDialog,
                       ShipmentResultDialog, SkuEditDialog, StocktakeDialog)
 from .images import ImageStore
 from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
@@ -176,6 +177,7 @@ class MainWindow(tk.Tk):
         setting_menu = tk.Menu(m, tearoff=0)
         setting_menu.add_command(label="雲端同步設定（GitHub）…", command=self.act_cloud_settings)
         setting_menu.add_command(label="立即上傳資料庫到雲端", command=self.act_cloud_push)
+        setting_menu.add_command(label="重新輸入共用密碼…", command=self.act_cloud_relogin)
         m.add_cascade(label="設定", menu=setting_menu)
         help_menu = tk.Menu(m, tearoff=0)
         help_menu.add_command(label="使用說明", command=self.act_help)
@@ -1022,11 +1024,57 @@ class MainWindow(tk.Tk):
         elif act == "error":
             self.status_var.set(f"雲端同步失敗：{rep.get('reason')}")
 
+    def _first_run_unlock(self) -> bool:
+        """未設定同步時，若程式夾帶 sync.key 就要求輸入共用密碼。"""
+        path, blob = keyblob.find_blob()
+        if not blob:
+            return False
+        retry = False
+        while True:
+            res = PasswordDialog(self, blob, retry=retry).show()
+            if not res:
+                return False
+            ok = self._apply_cloud_credentials(res, source=path)
+            if ok:
+                return True
+            retry = True
+
+    def _apply_cloud_credentials(self, data: dict, source: str = "") -> bool:
+        """驗證憑證可用後才寫入設定（避免存進壞掉的 token）。"""
+        from .cloud import CloudError, GitHubClient
+        try:
+            info = GitHubClient(data["repo"], data["token"], data.get("branch", "main")).test()
+        except CloudError as exc:
+            messagebox.showerror("無法連線",
+                                 str(exc) + "\n\n請確認網路，或向管理員索取新的密碼／憑證。")
+            return False
+        if not info.get("can_push"):
+            messagebox.showwarning("權限不足", "這組憑證只能讀取，無法上傳庫存變更。請向管理員索取可寫入的憑證。")
+        self.cloud.save_config(enabled=True, repo=data["repo"], branch=data.get("branch", "main"),
+                               token=data["token"])
+        self.status_var.set(f"已啟用雲端同步：{info.get('full_name')}（來源 {os.path.basename(source) if source else '手動輸入'}）")
+        return True
+
+    def act_cloud_relogin(self):
+        path, blob = keyblob.find_blob()
+        if not blob:
+            messagebox.showinfo("沒有內建憑證",
+                                "找不到 sync.key。\n請改用「設定 → 雲端同步設定」手動填入。")
+            return
+        res = PasswordDialog(self, blob).show()
+        if not res:
+            return
+        if self._apply_cloud_credentials(res, source=path):
+            self.cloud.readonly = False
+            self._startup_sync()
+
     def _startup_sync(self):
         cloud = self.cloud
         self._refresh_cloud_status()
         if not cloud.enabled:
-            return
+            if not self._first_run_unlock():
+                self._refresh_cloud_status()
+                return
         self.status_var.set("正在與雲端同步…")
 
         def work():
