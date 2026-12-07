@@ -459,9 +459,9 @@ class MainWindow(tk.Tk):
                 self._on_sku_select(out[0])
         st = self.store.stats()
         self.inv_summary.set(
-            f"SKU {st['sku_count']}｜現有庫存 {st['stock_total']} 件｜訂單已鎖 {st['locked_total']} 件"
-            f"｜整倉可用 {st['available_total']} 件｜預購需求 {st['demand_total']} 件"
-            f"｜建議採購 {st['need_total']} 件")
+            f"SKU {st['sku_count']}｜現有庫存 {st['stock_total']} 件"
+            f"｜訂單已鎖 {st['locked_all_total']} 件（已安排+未安排 {st['locked_total']}＋預購 {st['demand_total']}）"
+            f"｜整倉可用 {st['available_total']} 件｜建議採購 {st['need_total']} 件")
 
     # ------------------------------------------------------------ 預購需求
     def _build_need_tab(self):
