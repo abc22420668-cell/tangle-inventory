@@ -1,0 +1,491 @@
+"""對話框：匯入預覽、採購單、盤點、SKU 編輯。"""
+from __future__ import annotations
+
+import os
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from .db import now_str
+from .excelio import FIELD_LABEL
+
+LABEL_KIND = {
+    "inventory": "初始庫存",
+    "orders": "訂單（已安排／預購）",
+    "purchase": "採購單（含集運單號）",
+    "stocktake": "盤點",
+    "shipment": "每日出貨",
+    "unknown": "無法判斷",
+}
+
+
+class BaseDialog(tk.Toplevel):
+    def __init__(self, master, title: str, size="760x560"):
+        super().__init__(master)
+        self.title(title)
+        self.geometry(size)
+        self.transient(master)
+        self.result = None
+        self.resizable(True, True)
+        self.grab_set()
+
+    def show(self):
+        self.wait_window()
+        return self.result
+
+    def _center(self):
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = (self.winfo_screenwidth() - w) // 2
+        y = (self.winfo_screenheight() - h) // 3
+        self.geometry(f"+{x}+{y}")
+
+
+class ImportPreviewDialog(BaseDialog):
+    """匯入前預覽：顯示自動辨識結果與前幾列，避免匯錯檔。"""
+
+    def __init__(self, master, path: str, sheet: dict, action: str):
+        super().__init__(master, "匯入預覽", "880x620")
+        self.path = path
+        self.sheet = sheet
+        self.action = action
+        pad = {"padx": 10, "pady": 4}
+
+        info = ttk.LabelFrame(self, text="檔案資訊")
+        info.pack(fill="x", **pad)
+        rows = [
+            ("檔名", os.path.basename(path)),
+            ("工作表", sheet["sheet"]),
+            ("表頭列", f"第 {sheet['header_row']} 列"),
+            ("資料列數", str(len(sheet["rows"]))),
+            ("自動判斷類型", LABEL_KIND.get(sheet["kind"], sheet["kind"])),
+            ("欄位對應", "、".join(f"{FIELD_LABEL.get(k, k)}→第{v + 1}欄"
+                                 for k, v in sorted(sheet["columns"].items(), key=lambda x: x[1]))),
+        ]
+        for i, (k, v) in enumerate(rows):
+            ttk.Label(info, text=k, width=12, font=("", 9, "bold")).grid(row=i, column=0, sticky="w", padx=8, pady=2)
+            ttk.Label(info, text=v, wraplength=700).grid(row=i, column=1, sticky="w", padx=8, pady=2)
+
+        opt = ttk.LabelFrame(self, text="匯入選項")
+        opt.pack(fill="x", **pad)
+        self.kind_var = tk.StringVar(value="ALLOCATED")
+        self.reset_var = tk.BooleanVar(value=False)
+        self.label_var = tk.StringVar(value=os.path.splitext(os.path.basename(path))[0])
+        if action == "orders":
+            ttk.Label(opt, text="這是哪一種訂單？").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+            ttk.Radiobutton(opt, text="已安排訂單（會從庫存扣除）", value="ALLOCATED",
+                            variable=self.kind_var).grid(row=0, column=1, sticky="w")
+            ttk.Radiobutton(opt, text="預購訂單（計算採購需求）", value="PREORDER",
+                            variable=self.kind_var).grid(row=0, column=2, sticky="w")
+        elif action == "inventory":
+            ttk.Checkbutton(opt, text="重設初始庫存（先清除舊的初始庫存紀錄）",
+                            variable=self.reset_var).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+        elif action == "stocktake":
+            ttk.Label(opt, text="盤點批次標籤").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+            ttk.Entry(opt, textvariable=self.label_var, width=40).grid(row=0, column=1, sticky="w")
+        elif action == "shipment":
+            ttk.Label(
+                opt, justify="left", wraplength=780,
+                text=("會用「訂單號＋SKU」與『訂單已鎖』逐筆比對：\n"
+                      "・比對相符 → 實扣現有庫存一次（同一訂單＋SKU 再匯入不會重複扣）\n"
+                      "・訂單號不在已安排訂單、或 SKU 不符 → 列為錯誤，不扣庫存\n"
+                      "・數量超過鎖定量 → 照扣，但標記「超出鎖定量」"),
+            ).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+        else:
+            ttk.Label(opt, text="採購單會依「集運單號 + SKU」彙總，重複匯入不會重複計入。").grid(
+                row=0, column=0, sticky="w", padx=8, pady=4)
+
+        prev = ttk.LabelFrame(self, text="前 8 列預覽")
+        prev.pack(fill="both", expand=True, **pad)
+        cols = list(sheet["columns"].keys())
+        tree = ttk.Treeview(prev, columns=cols, show="headings", height=8)
+        for c in cols:
+            tree.heading(c, text=FIELD_LABEL.get(c, c))
+            tree.column(c, width=180, anchor="w")
+        for rec in sheet["rows"][:8]:
+            tree.insert("", "end", values=[str(rec.get(c, "") or "")[:60] for c in cols])
+        tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+        warn = ""
+        if sheet["kind"] in ("unknown",) or (action != "stocktake" and sheet["kind"] != action):
+            warn = f"注意：自動判斷為「{LABEL_KIND.get(sheet['kind'])}」，與你選擇的匯入動作不同，請確認。"
+        if sheet.get("warnings"):
+            warn += " " + " ".join(sheet["warnings"])
+        if warn:
+            ttk.Label(self, text=warn, foreground="#B00020", wraplength=820).pack(fill="x", padx=10)
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=10, pady=10)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="開始匯入", command=self._ok).pack(side="right", padx=8)
+
+    def _ok(self):
+        if len(self.sheet["rows"]) == 0:
+            messagebox.showwarning("沒有資料", "這個檔案沒有可匯入的資料列。", parent=self)
+            return
+        self.result = {
+            "kind": self.kind_var.get(),
+            "reset": self.reset_var.get(),
+            "label": self.label_var.get().strip(),
+        }
+        self.destroy()
+
+
+class PurchaseDialog(BaseDialog):
+    """建立採購單：以集運單號彙總採購 SKU 數量。"""
+
+    def __init__(self, master, store, preset: dict | None = None):
+        super().__init__(master, "建立採購單", "900x620")
+        self.store = store
+        self.lines: dict[int, int] = {}
+        self.sku_map: dict[str, int] = {}
+        pad = {"padx": 10, "pady": 4}
+
+        head = ttk.LabelFrame(self, text="採購單資訊")
+        head.pack(fill="x", **pad)
+        ttk.Label(head, text="集運單號").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        self.cons_var = tk.StringVar()
+        ttk.Entry(head, textvariable=self.cons_var, width=32).grid(row=0, column=1, sticky="w")
+        ttk.Label(head, text="（必填，同一集運單號的 SKU 會歸在同一張採購單）").grid(
+            row=0, column=2, sticky="w")
+        self.receive_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(head, text="建立時即標記為已到貨（同時寫入庫存）",
+                        variable=self.receive_var).grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
+
+        add = ttk.LabelFrame(self, text="加入明細")
+        add.pack(fill="x", **pad)
+        self.sku_var = tk.StringVar()
+        names = [f"{r['code']} {r['name']}" for r in store.overview()]
+        self.combo = ttk.Combobox(add, textvariable=self.sku_var, values=names, width=52, state="readonly")
+        self.combo.grid(row=0, column=0, padx=8, pady=6)
+        ttk.Label(add, text="數量").grid(row=0, column=1)
+        self.qty_var = tk.StringVar(value="1")
+        ttk.Entry(add, textvariable=self.qty_var, width=8).grid(row=0, column=2, padx=6)
+        ttk.Button(add, text="加入", command=self._add).grid(row=0, column=3, padx=4)
+        ttk.Button(add, text="帶入建議採購量", command=self._fill_suggest).grid(row=0, column=4, padx=4)
+        ttk.Button(add, text="清除明細", command=self._clear).grid(row=0, column=5, padx=4)
+
+        body = ttk.LabelFrame(self, text="採購明細")
+        body.pack(fill="both", expand=True, **pad)
+        cols = ("code", "name", "qty", "suggest")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", height=12)
+        for c, t, w in (("code", "SKU代碼", 80), ("name", "SKU名稱", 360),
+                        ("qty", "採購數量", 100), ("suggest", "系統建議", 100)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="center" if c != "name" else "w")
+        self.tree.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        ttk.Scrollbar(body, orient="vertical", command=self.tree.yview).pack(side="left", fill="y")
+        ttk.Button(body, text="移除所選", command=self._remove).pack(side="bottom", padx=6, pady=6)
+
+        self.total_var = tk.StringVar(value="合計 0 件 / 0 種")
+        ttk.Label(self, textvariable=self.total_var).pack(fill="x", padx=12)
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=10, pady=10)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="建立採購單", command=self._ok).pack(side="right", padx=8)
+
+        self._sku_rows = store.overview()
+        self._by_label = {f"{r['code']} {r['name']}": r["id"] for r in self._sku_rows}
+        self._suggest = {r["sku_id"]: r["suggest"] for r in store.purchase_need()}
+        if preset:
+            for sku_id, qty in preset.items():
+                self.lines[sku_id] = qty
+            self._render()
+
+    # --
+    def _add(self):
+        label = self.sku_var.get()
+        if not label:
+            messagebox.showinfo("請選擇 SKU", "請先從清單選擇 SKU。", parent=self)
+            return
+        try:
+            qty = int(self.qty_var.get())
+        except ValueError:
+            messagebox.showerror("數量錯誤", "數量必須是整數。", parent=self)
+            return
+        if qty <= 0:
+            messagebox.showerror("數量錯誤", "數量必須大於 0。", parent=self)
+            return
+        sku_id = self._by_label[label]
+        self.lines[sku_id] = self.lines.get(sku_id, 0) + qty
+        self._render()
+
+    def _fill_suggest(self):
+        added = 0
+        for r in self.store.purchase_need():
+            if r["suggest"] > 0 and self.lines.get(r["sku_id"], 0) < r["suggest"]:
+                self.lines[r["sku_id"]] = r["suggest"]
+                added += 1
+        self._render()
+        if added == 0:
+            messagebox.showinfo("沒有建議", "目前沒有需要採購的 SKU（建議採購量皆為 0）。", parent=self)
+
+    def _clear(self):
+        self.lines.clear()
+        self._render()
+
+    def _remove(self):
+        for iid in self.tree.selection():
+            self.lines.pop(int(iid), None)
+        self._render()
+
+    def _render(self):
+        self.tree.delete(*self.tree.get_children())
+        names = {r["id"]: (r["code"], r["name"]) for r in self._sku_rows}
+        for sku_id, qty in sorted(self.lines.items()):
+            code, name = names.get(sku_id, ("?", "?"))
+            self.tree.insert("", "end", iid=str(sku_id), values=(code, name, qty,
+                                                                self._suggest.get(sku_id, 0)))
+        self.total_var.set(f"合計 {sum(self.lines.values())} 件 / {len(self.lines)} 種")
+
+    def _ok(self):
+        cons = self.cons_var.get().strip()
+        if not cons:
+            messagebox.showerror("缺少集運單號", "請填寫集運單號。", parent=self)
+            return
+        if not self.lines:
+            messagebox.showerror("沒有明細", "請至少加入一筆採購 SKU。", parent=self)
+            return
+        self.result = {"consolidation_no": cons, "items": list(self.lines.items()),
+                       "receive": self.receive_var.get()}
+        self.destroy()
+
+
+class StocktakeDialog(BaseDialog):
+    """手動盤點：輸入盤點時間與各 SKU 實盤數量。"""
+
+    def __init__(self, master, store):
+        super().__init__(master, "手動盤點", "900x620")
+        self.store = store
+        self.lines: dict[int, int] = {}
+        pad = {"padx": 10, "pady": 4}
+
+        head = ttk.LabelFrame(self, text="盤點資訊")
+        head.pack(fill="x", **pad)
+        ttk.Label(head, text="盤點時間").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        self.ts_var = tk.StringVar(value=now_str())
+        ttk.Entry(head, textvariable=self.ts_var, width=24).grid(row=0, column=1, sticky="w")
+        ttk.Label(head, text="批次標籤").grid(row=0, column=2, sticky="w", padx=8)
+        self.label_var = tk.StringVar(value="每週盤點 " + now_str()[:10])
+        ttk.Entry(head, textvariable=self.label_var, width=28).grid(row=0, column=3, sticky="w")
+
+        add = ttk.LabelFrame(self, text="輸入盤點數量")
+        add.pack(fill="x", **pad)
+        self.sku_var = tk.StringVar()
+        rows = store.overview()
+        self._by_label = {f"{r['code']} {r['name']}": r["id"] for r in rows}
+        self._balances = {r["id"]: r["stock"] for r in rows}
+        self._names = {r["id"]: (r["code"], r["name"]) for r in rows}
+        self.combo = ttk.Combobox(add, textvariable=self.sku_var, values=list(self._by_label),
+                                  width=52, state="readonly")
+        self.combo.grid(row=0, column=0, padx=8, pady=6)
+        ttk.Label(add, text="實盤數量").grid(row=0, column=1)
+        self.qty_var = tk.StringVar(value="0")
+        ttk.Entry(add, textvariable=self.qty_var, width=8).grid(row=0, column=2, padx=6)
+        ttk.Button(add, text="加入", command=self._add).grid(row=0, column=3, padx=4)
+        ttk.Button(add, text="帶入全部 SKU（以帳面為初值）", command=self._fill_all).grid(
+            row=0, column=4, padx=4)
+        ttk.Button(add, text="清除", command=self._clear).grid(row=0, column=5, padx=4)
+
+        body = ttk.LabelFrame(self, text="盤點明細（差異會自動記錄）")
+        body.pack(fill="both", expand=True, **pad)
+        cols = ("code", "name", "book", "counted", "diff")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", height=12)
+        for c, t, w in (("code", "SKU代碼", 80), ("name", "SKU名稱", 340),
+                        ("book", "帳面", 90), ("counted", "盤點", 90), ("diff", "差異", 90)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="center" if c != "name" else "w")
+        self.tree.tag_configure("diff", background="#FFF2CC")
+        self.tree.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        ttk.Scrollbar(body, orient="vertical", command=self.tree.yview).pack(side="left", fill="y")
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=10, pady=10)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="套用盤點", command=self._ok).pack(side="right", padx=8)
+
+    def _add(self):
+        label = self.sku_var.get()
+        if not label:
+            return
+        try:
+            qty = int(self.qty_var.get())
+        except ValueError:
+            messagebox.showerror("數量錯誤", "盤點數量必須是整數。", parent=self)
+            return
+        self.lines[self._by_label[label]] = qty
+        self._render()
+
+    def _fill_all(self):
+        for sku_id, bal in self._balances.items():
+            self.lines[sku_id] = bal
+        self._render()
+
+    def _clear(self):
+        self.lines.clear()
+        self._render()
+
+    def _render(self):
+        self.tree.delete(*self.tree.get_children())
+        for sku_id, counted in sorted(self.lines.items()):
+            code, name = self._names.get(sku_id, ("?", "?"))
+            book = self._balances.get(sku_id, 0)
+            diff = counted - book
+            self.tree.insert("", "end", iid=str(sku_id), values=(code, name, book, counted, diff),
+                             tags=("diff",) if diff else ())
+
+    def _ok(self):
+        if not self.lines:
+            messagebox.showerror("沒有明細", "請至少輸入一個 SKU 的盤點數量。", parent=self)
+            return
+        label = self.label_var.get().strip() or ("盤點 " + self.ts_var.get())
+        self.result = {"ts": self.ts_var.get().strip(), "label": label,
+                       "items": list(self.lines.items())}
+        self.destroy()
+
+
+class SkuEditDialog(BaseDialog):
+    def __init__(self, master, store, sku_id: int):
+        super().__init__(master, "編輯 SKU", "640x400")
+        self.store = store
+        self.sku_id = sku_id
+        row = store.conn.execute("SELECT * FROM sku WHERE id=?", (sku_id,)).fetchone()
+        pad = {"padx": 12, "pady": 6}
+        self.name_var = tk.StringVar(value=row["name"])
+        self.brand_var = tk.StringVar(value=row["brand"] or "")
+        self.url_var = tk.StringVar(value=row["image_url"] or "")
+        self.note_var = tk.StringVar(value=row["note"] or "")
+        ttk.Label(self, text="SKU 代碼").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(self, text=row["code"]).grid(row=0, column=1, sticky="w", **pad)
+        ttk.Label(self, text="SKU 名稱").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.name_var, width=44).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(self, text="品牌").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.brand_var, width=24).grid(row=2, column=1, sticky="w", **pad)
+        ttk.Label(self, text="（留空＝不列入採購需求；目前 Tangle 商品請填 Tangle，新品牌直接打名稱）",
+                  foreground="#666").grid(row=3, column=1, sticky="w", padx=12)
+        ttk.Label(self, text="圖片連結").grid(row=4, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.url_var, width=44).grid(row=4, column=1, sticky="w", **pad)
+        ttk.Label(self, text="備註").grid(row=5, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.note_var, width=44).grid(row=5, column=1, sticky="w", **pad)
+        bar = ttk.Frame(self)
+        bar.grid(row=6, column=0, columnspan=2, pady=16)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self._ok).pack(side="right", padx=8)
+
+    def _ok(self):
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showerror("名稱空白", "SKU 名稱不可空白。", parent=self)
+            return
+        self.store.update_sku(self.sku_id, name=name, brand=self.brand_var.get().strip(),
+                              image_url=self.url_var.get().strip(), note=self.note_var.get().strip())
+        self.result = True
+        self.destroy()
+
+
+class ShipmentResultDialog(BaseDialog):
+    """每日出貨匯入結果：成功／重複／錯誤／超出鎖定量 分段列出。"""
+
+    def __init__(self, master, rep: dict):
+        super().__init__(master, "每日出貨匯入結果", "900x600")
+        head = ttk.Frame(self, padding=(12, 10))
+        head.pack(fill="x")
+        ttk.Label(
+            head, justify="left", font=("", 10, "bold"),
+            text=(f"比對相符並已扣庫存：{rep['ok']} 筆／{rep['qty']} 件\n"
+                  f"重複（已扣過，未再扣）：{rep['dup']} 筆\n"
+                  f"錯誤（未扣庫存）：{len(rep['errors'])} 筆\n"
+                  f"超出鎖定量（仍照扣，已標記）：{len(rep['overs'])} 筆"),
+        ).pack(anchor="w")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=12, pady=6)
+        cols = ("type", "order_no", "sku", "qty", "reason")
+        tree = ttk.Treeview(body, columns=cols, show="headings", height=16)
+        for key, title, width in (("type", "類別", 110), ("order_no", "訂單號", 150),
+                                  ("sku", "出貨表 SKU", 260), ("qty", "數量", 70),
+                                  ("reason", "說明", 300)):
+            tree.heading(key, text=title)
+            tree.column(key, width=width, anchor="center" if key == "qty" else "w")
+        tree.tag_configure("err", foreground="#C00000")
+        tree.tag_configure("dup", foreground="#8A6D00")
+        tree.tag_configure("over", foreground="#7A4B00")
+        for e in rep["errors"]:
+            tree.insert("", "end", values=("錯誤（未扣）", e["order_no"], e["raw_sku"],
+                                           e["qty"], e["reason"]), tags=("err",))
+        for d in rep["duplicates"]:
+            tree.insert("", "end", values=("重複（未扣）", d["order_no"], d["raw_sku"],
+                                           d["qty"], d["reason"]), tags=("dup",))
+        for o in rep["overs"]:
+            tree.insert("", "end", values=("超出鎖定量", o["order_no"], o["raw_sku"], o["qty"],
+                                           f"鎖定 {o['locked']} 件，超出 {o['over']} 件（已照扣）"),
+                        tags=("over",))
+        tree.pack(side="left", fill="both", expand=True)
+        ttk.Scrollbar(body, orient="vertical", command=tree.yview).pack(side="left", fill="y")
+
+        bar = ttk.Frame(self, padding=(12, 8))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+
+
+class CloudSettingsDialog(BaseDialog):
+    """GitHub 雲端同步設定（repo / 分支 / token）。"""
+
+    def __init__(self, master, cloud):
+        super().__init__(master, "雲端同步設定（GitHub）", "760x460")
+        self.cloud = cloud
+        from .cloud import GitHubClient
+
+        pad = {"padx": 12, "pady": 6}
+        ttk.Label(
+            self, justify="left", wraplength=720,
+            text=("資料庫會放在你指定的 GitHub 私有 repo，各辦公室開程式時自動下載最新版，\n"
+                  "並以「編輯鎖」確保同一時間只有一台在改資料，避免互相覆蓋。\n"
+                  "Token 只存在本機，不會寫進 repo。建議用 fine-grained PAT，\n"
+                  "權限只給該資料庫 repo 的 Contents: Read and write。"),
+            foreground="#444").grid(row=0, column=0, columnspan=2, sticky="w", **pad)
+
+        self.enabled_var = tk.BooleanVar(value=bool(cloud.cfg.get("enabled")))
+        ttk.Checkbutton(self, text="啟用雲端同步", variable=self.enabled_var).grid(
+            row=1, column=1, sticky="w", **pad)
+
+        self.repo_var = tk.StringVar(value=cloud.cfg.get("repo", ""))
+        self.branch_var = tk.StringVar(value=cloud.cfg.get("branch", "main"))
+        self.token_var = tk.StringVar(value=cloud.cfg.get("token", ""))
+        ttk.Label(self, text="Repo（owner/name）").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.repo_var, width=48).grid(row=2, column=1, sticky="w", **pad)
+        ttk.Label(self, text="分支").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.branch_var, width=20).grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(self, text="存取 token").grid(row=4, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.token_var, width=48, show="•").grid(row=4, column=1, sticky="w", **pad)
+
+        self.result_var = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.result_var, foreground="#0A5", wraplength=700).grid(
+            row=5, column=0, columnspan=2, sticky="w", **pad)
+
+        bar = ttk.Frame(self)
+        bar.grid(row=6, column=0, columnspan=2, pady=14)
+        ttk.Button(bar, text="測試連線", command=self._test).pack(side="left", padx=6)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=6)
+        ttk.Button(bar, text="儲存", command=self._save).pack(side="right", padx=6)
+
+    def _test(self):
+        from .cloud import CloudError, GitHubClient
+        try:
+            info = GitHubClient(self.repo_var.get().strip(), self.token_var.get().strip(),
+                                self.branch_var.get().strip() or "main").test()
+        except CloudError as exc:
+            self.result_var.set(f"✗ {exc}")
+            return
+        self.result_var.set(
+            f"✓ 連線成功：{info['full_name']}"
+            f"｜私有 repo：{'是' if info['private'] else '否'}"
+            f"｜可寫入：{'是' if info['can_push'] else '否（只能讀取）'}")
+
+    def _save(self):
+        if self.enabled_var.get() and not (self.repo_var.get().strip() and self.token_var.get().strip()):
+            messagebox.showerror("資料不完整", "啟用同步時必須填 repo 與 token。", parent=self)
+            return
+        self.result = {"enabled": self.enabled_var.get(), "repo": self.repo_var.get().strip(),
+                       "branch": self.branch_var.get().strip() or "main",
+                       "token": self.token_var.get().strip()}
+        self.destroy()

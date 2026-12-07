@@ -1,0 +1,291 @@
+"""Excel 讀取（自動辨識表頭）與匯出。"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from datetime import datetime
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from .db import parse_dt
+
+# 表頭關鍵字（依優先順序比對；同時支援簡體與繁體）
+HEADER_HINTS: list[tuple[str, list[str]]] = [
+    ("order_no", ["订单号", "訂單號", "订单编号", "訂單編號", "orderno"]),
+    ("consolidation", ["集运单号", "集運單號", "运单号", "運單號", "集運編號", "集运编号"]),
+    ("counted", ["盘点数量", "盤點數量", "实际数量", "實際數量", "库存数量", "庫存數量",
+                 "现有数量", "現有數量", "盘点数", "盤點數", "实盘数", "實盤數"]),
+    ("ts", ["盘点时间", "盤點時間", "盘点日期", "盤點日期", "时间", "時間", "日期"]),
+    ("image", ["图片链接", "圖片鏈接", "图片", "圖片", "imageurl", "image"]),
+    ("qty", ["数量", "數量", "件数", "件數", "qty"]),
+    ("sku", ["商品sku", "品名sku", "sku名称", "sku名稱", "sku", "商品编号", "商品編號", "卖家sku"]),
+    ("name", ["品名", "名称", "名稱", "商品名称", "商品名稱"]),
+]
+
+FIELD_LABEL = {
+    "order_no": "訂單號", "consolidation": "集運單號", "counted": "盤點數量",
+    "ts": "日期時間", "image": "圖片鏈接", "qty": "數量", "sku": "SKU", "name": "品名SKU",
+}
+
+
+def _cell_text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    return str(v).strip()
+
+
+def _key(text: str) -> str:
+    t = re.sub(r"[\s\u3000\-_()（）\[\]【】:：]+", "", str(text or "")).lower()
+    return t
+
+
+def parse_int(v, default=None):
+    if v is None or v == "":
+        return default
+    if isinstance(v, (int,)):
+        return int(v)
+    if isinstance(v, float):
+        return int(round(v))
+    text = _key(str(v))
+    text = text.replace(",", "")
+    m = re.search(r"-?\d+", text)
+    return int(m.group()) if m else default
+
+
+def _match_field(header: str, used: set[str]) -> str | None:
+    h = _key(header)
+    if not h:
+        return None
+    for field, hints in HEADER_HINTS:
+        if field in used:
+            continue
+        for hint in hints:
+            k = _key(hint)
+            if h == k or k in h:
+                return field
+    return None
+
+
+def read_sheet(path: str) -> dict:
+    """讀取第一個工作表，自動找出表頭列並對應欄位。
+
+    回傳：{kind, header_row, columns{field:index}, rows[{field:value}], headers, sheet, warnings}
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    wb = openpyxl.load_workbook(path, data_only=True)
+    ws = wb.active
+    grid = [[c for c in row] for row in ws.iter_rows(values_only=True)]
+    warnings: list[str] = []
+
+    best = None
+    for idx, row in enumerate(grid[:15]):
+        used: set[str] = set()
+        cols: dict[str, int] = {}
+        for ci, cell in enumerate(row):
+            field = _match_field(_cell_text(cell), used)
+            if field:
+                used.add(field)
+                cols[field] = ci
+        score = len(cols)
+        if score >= 2 and (best is None or score > best[0]):
+            best = (score, idx, cols)
+
+    if best is None:
+        raise ValueError("找不到可辨識的表頭（需含訂單號／SKU／數量等欄位）。")
+
+    header_row = best[1]
+    cols = best[2]
+    headers = [_cell_text(c) for c in grid[header_row]]
+
+    rows = []
+    skipped = 0
+    for row in grid[header_row + 1:]:
+        rec = {}
+        for field, ci in cols.items():
+            rec[field] = row[ci] if ci < len(row) else None
+        # 完全空白列直接略過
+        if all(_cell_text(v) == "" for v in rec.values()):
+            continue
+        # 排除小計／合計列
+        joined = " ".join(_cell_text(v) for v in rec.values())
+        if re.search(r"^(合计|合計|小计|小計|总计|總計)", joined):
+            skipped += 1
+            continue
+        rows.append(rec)
+
+    kind = detect_kind(cols)
+    if kind == "unknown":
+        warnings.append("無法自動判斷檔案類型，請在上方手動指定。")
+    return {
+        "kind": kind,
+        "header_row": header_row + 1,
+        "columns": cols,
+        "headers": headers,
+        "rows": rows,
+        "sheet": ws.title,
+        "skipped": skipped,
+        "warnings": warnings,
+        "file_hash": sha256_file(path),
+    }
+
+
+def detect_kind(cols: dict) -> str:
+    if "consolidation" in cols and ("sku" in cols or "name" in cols):
+        return "purchase"
+    if "counted" in cols and "order_no" not in cols:
+        return "stocktake"
+    if "ts" in cols and "order_no" not in cols:
+        return "stocktake"
+    if "order_no" in cols and ("sku" in cols or "name" in cols):
+        return "orders"
+    if ("name" in cols or "sku" in cols) and ("counted" in cols or "qty" in cols):
+        return "inventory"
+    return "unknown"
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- 匯出
+
+_HDR_FILL = PatternFill("solid", fgColor="1F3864")
+_HDR_FONT = Font(bold=True, color="FFFFFF", size=11)
+_THIN = Side(style="thin", color="BFBFBF")
+_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_WARN_FILL = PatternFill("solid", fgColor="FFF2CC")
+
+
+def _write_sheet(ws, title: str, headers: list[str], rows: list[list], widths=None, highlight=None):
+    ws.title = title
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.fill = _HDR_FILL
+        cell.font = _HDR_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = _BORDER
+    for r in rows:
+        ws.append(r)
+    for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=len(headers)):
+        for cell in row:
+            cell.border = _BORDER
+            cell.alignment = Alignment(vertical="center")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(ws.max_row, 1)}"
+    for i, h in enumerate(headers, 1):
+        width = (widths or {}).get(h)
+        if width is None:
+            longest = len(str(h))
+            for row in rows[:200]:
+                if i - 1 < len(row):
+                    longest = max(longest, len(str(row[i - 1])))
+            width = min(max(10, longest * 1.8), 46)
+        ws.column_dimensions[get_column_letter(i)].width = width
+    if highlight:
+        for ridx in highlight:
+            for cell in ws[ridx + 2]:
+                cell.fill = _WARN_FILL
+
+
+def export_workbook(path: str, store) -> str:
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    ov = store.overview()
+    _write_sheet(
+        wb.create_sheet(), "SKU庫存總覽",
+        ["SKU代碼", "SKU名稱", "品牌", "系列", "現有庫存", "訂單已鎖", "已出貨",
+         "盤點調整", "整倉可用", "預購需求", "在途採購", "建議採購", "初始庫存",
+         "採購到貨", "圖片連結", "備註"],
+        [[r["code"], r["name"], r["brand"], r["series"], r["stock"], r["locked"], r["shipped"],
+          r["stocktake_adj"], r["available"], r["preorder_demand"], r["in_transit"],
+          r["need_order"], r["init_qty"], r["purchase_in"],
+          r["image_url"] or "", r["note"] or ""] for r in ov],
+        widths={"SKU名稱": 30, "圖片連結": 40, "備註": 24},
+    )
+
+    need = store.purchase_need()
+    _write_sheet(
+        wb.create_sheet(), "採購需求",
+        ["SKU代碼", "SKU名稱", "品牌", "預購需求", "整倉可用", "在途採購", "建議採購", "訂單數"],
+        [[r["code"], r["name"], r["brand"], r["demand"], r["available"], r["in_transit"],
+          r["suggest"], r["order_count"]] for r in need],
+        highlight=[i for i, r in enumerate(need) if r["suggest"] > 0],
+    )
+
+    ships = store.shipment_rows()
+    _write_sheet(
+        wb.create_sheet(), "每日出貨",
+        ["訂單號", "SKU原始字串", "SKU代碼", "SKU名稱", "出貨數量", "鎖定量", "超出鎖定量", "狀態", "匯入時間"],
+        [[r["order_no"], r["raw_sku"], r["code"], r["name"], r["qty"], r["locked_qty"],
+          r["over_qty"], "超出鎖定量" if r["status"] == "OVER" else "相符",
+          r["imported_at"]] for r in ships],
+        widths={"SKU原始字串": 34},
+        highlight=[i for i, r in enumerate(ships) if r["status"] == "OVER"],
+    )
+
+    po = store.purchase_rows()
+    _write_sheet(
+        wb.create_sheet(), "採購單",
+        ["集運單號", "SKU代碼", "SKU名稱", "數量", "狀態", "建立時間", "到貨時間"],
+        [[r["consolidation_no"], r["code"], r["name"], r["qty"], r["status_text"],
+          r["created_at"], r["received_at"] or ""] for r in po],
+    )
+
+    st = store.stocktake_history()
+    _write_sheet(
+        wb.create_sheet(), "盤點差異",
+        ["盤點時間", "盤點批次", "SKU代碼", "SKU名稱", "盤點數量", "帳面數量", "差異"],
+        [[r["ts"], r["label"], r["code"], r["name"], r["counted"], r["book"], r["diff"]]
+         for r in st],
+        highlight=[i for i, r in enumerate(st) if r["diff"] != 0],
+    )
+
+    od = store.order_rows()
+    _write_sheet(
+        wb.create_sheet(), "訂單明細",
+        ["訂單號", "類型", "原始SKU字串", "SKU代碼", "SKU名稱", "數量", "匯入時間"],
+        [[r["order_no"], r["kind_text"], r["raw_sku"], r["code"], r["name"], r["qty"],
+          r["imported_at"]] for r in od],
+        widths={"原始SKU字串": 38},
+    )
+
+    bt = store.batches()
+    _write_sheet(
+        wb.create_sheet(), "匯入批次",
+        ["批次", "類型", "檔名", "匯入時間", "總列數", "新增", "重複略過", "其他略過", "備註"],
+        [[r["id"], r["kind_text"], r["filename"], r["imported_at"], r["rows_total"],
+          r["rows_new"], r["rows_dup"], r["rows_skipped"], r["note"] or ""] for r in bt],
+        widths={"檔名": 50},
+    )
+
+    wb.save(path)
+    return path
+
+
+def export_purchase_order(path: str, store, consolidation_no: str) -> str:
+    rows = store.purchase_rows(consolidation_no)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    total = sum(r["qty"] for r in rows)
+    _write_sheet(
+        ws, "採購單",
+        ["集運單號", "SKU代碼", "SKU名稱", "數量", "狀態"],
+        [[r["consolidation_no"], r["code"], r["name"], r["qty"], r["status_text"]] for r in rows],
+    )
+    ws.append(["合計", "", "", total, ""])
+    for cell in ws[ws.max_row]:
+        cell.font = Font(bold=True)
+        cell.border = _BORDER
+    wb.save(path)
+    return path

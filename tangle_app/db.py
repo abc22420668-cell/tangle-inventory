@@ -1,0 +1,160 @@
+"""SQLite 結構與連線。
+
+設計原則：庫存只有一個事實來源 —— ledger（流水帳）。
+任何「現有庫存」都是 INIT / ALLOC / PURCHASE_IN / ADJUST / STOCKTAKE 依時間回放的結果，
+因此盤點必然覆蓋帳面、差異必然可查、匯入必然可回溯（batch_id）。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, timezone, timedelta
+
+TZ = timezone(timedelta(hours=8))  # 台北時間
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+
+CREATE TABLE IF NOT EXISTS sku (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT UNIQUE,
+    name        TEXT NOT NULL,
+    norm_name   TEXT NOT NULL,
+    series      TEXT,
+    brand       TEXT NOT NULL DEFAULT 'Tangle',
+    is_tangle   INTEGER NOT NULL DEFAULT 1,
+    image_url   TEXT,
+    image_path  TEXT,
+    note        TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sku_norm ON sku(norm_name);
+
+CREATE TABLE IF NOT EXISTS alias (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw_name    TEXT NOT NULL UNIQUE,
+    norm_raw    TEXT NOT NULL,
+    sku_id      INTEGER NOT NULL REFERENCES sku(id) ON DELETE CASCADE,
+    source      TEXT NOT NULL DEFAULT 'manual',   -- seed / manual / auto
+    confidence  REAL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alias_norm ON alias(norm_raw);
+
+CREATE TABLE IF NOT EXISTS batch (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,      -- inventory / allocated / preorder / purchase / stocktake
+    filename    TEXT NOT NULL,
+    file_hash   TEXT,
+    imported_at TEXT NOT NULL,
+    rows_total  INTEGER NOT NULL DEFAULT 0,
+    rows_new    INTEGER NOT NULL DEFAULT 0,
+    rows_dup    INTEGER NOT NULL DEFAULT 0,
+    rows_skipped INTEGER NOT NULL DEFAULT 0,
+    note        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no    TEXT NOT NULL,
+    kind        TEXT NOT NULL,      -- ALLOCATED / PREORDER
+    raw_sku     TEXT NOT NULL,
+    sku_id      INTEGER NOT NULL REFERENCES sku(id),
+    qty         INTEGER NOT NULL,
+    image_url   TEXT,
+    batch_id    INTEGER REFERENCES batch(id),
+    imported_at TEXT NOT NULL,
+    UNIQUE(order_no, raw_sku)
+);
+CREATE INDEX IF NOT EXISTS idx_orders_kind ON orders(kind, sku_id);
+
+CREATE TABLE IF NOT EXISTS ledger (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    sku_id      INTEGER NOT NULL REFERENCES sku(id),
+    kind        TEXT NOT NULL,      -- INIT / ALLOC(僅鎖定,不影響現有庫存) / PURCHASE_IN /
+                                    -- STOCKTAKE / ADJUST / SHIP(每日出貨,扣現有庫存)
+    qty         INTEGER NOT NULL,   -- 增減量；STOCKTAKE 為盤點實數（絕對值）
+    delta       INTEGER NOT NULL DEFAULT 0,  -- 僅 STOCKTAKE：盤點數 - 帳面數
+    ref         TEXT,               -- 訂單號 / 集運單號 / 盤點批次標籤
+    batch_id    INTEGER REFERENCES batch(id),
+    note        TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_sku ON ledger(sku_id, ts, id);
+
+CREATE TABLE IF NOT EXISTS shipment (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no    TEXT NOT NULL,
+    raw_sku     TEXT NOT NULL,
+    sku_id      INTEGER NOT NULL REFERENCES sku(id),
+    qty         INTEGER NOT NULL,
+    locked_qty  INTEGER NOT NULL DEFAULT 0,   -- 比對當下該訂單鎖定的數量
+    over_qty    INTEGER NOT NULL DEFAULT 0,   -- 超出鎖定量的數量（照扣但標記）
+    status      TEXT NOT NULL DEFAULT 'MATCHED',  -- MATCHED / OVER
+    batch_id    INTEGER REFERENCES batch(id),
+    imported_at TEXT NOT NULL,
+    note        TEXT,
+    UNIQUE(order_no, raw_sku)
+);
+CREATE INDEX IF NOT EXISTS idx_shipment_sku ON shipment(sku_id);
+
+CREATE TABLE IF NOT EXISTS purchase (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    consolidation_no TEXT NOT NULL,   -- 集運單號
+    sku_id           INTEGER NOT NULL REFERENCES sku(id),
+    qty              INTEGER NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'ORDERED',  -- ORDERED / RECEIVED
+    unit_note        TEXT,
+    created_at       TEXT NOT NULL,
+    received_at      TEXT,
+    batch_id         INTEGER REFERENCES batch(id),
+    UNIQUE(consolidation_no, sku_id)
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ignore_sku (
+    raw_name   TEXT PRIMARY KEY,      -- 匯入時要忽略的外部 SKU 字串
+    norm       TEXT NOT NULL,
+    reason     TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def now_str() -> str:
+    return datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_dt(value) -> str:
+    """把 Excel 的日期/字串統一成 'YYYY-MM-DD HH:MM:SS'（台北時間）。"""
+    if value is None or value == "":
+        return now_str()
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    text = str(value).strip().replace("T", " ").replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%Y%m%d %H%M", "%Y%m%d", "%m-%d %H:%M", "%m/%d %H:%M"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            if dt.year < 2000:  # 只給了月日時補上今年
+                dt = dt.replace(year=datetime.now(TZ).year)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return text if text else now_str()
+
+
+def connect(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn

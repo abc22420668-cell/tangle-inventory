@@ -1,0 +1,1145 @@
+"""主視窗（Tkinter）。"""
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import tkinter as tk
+from datetime import datetime
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from PIL import Image, ImageTk
+
+from . import excelio
+from .db import now_str
+from .cloud import CloudSync
+from .dialogs import (CloudSettingsDialog, ImportPreviewDialog, PurchaseDialog,
+                      ShipmentResultDialog, SkuEditDialog, StocktakeDialog)
+from .images import ImageStore
+from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
+
+FONT = "Microsoft JhengHei UI"
+THUMB = (36, 36)
+DETAIL_THUMB = (150, 150)
+
+
+def f(bold=False, size=10):
+    return (FONT, size, "bold" if bold else "normal")
+
+
+def write_action(fn):
+    """唯讀模式（別台正在作業）時，擋下所有寫入動作。"""
+    def wrapper(self, *args, **kwargs):
+        if not self._can_write():
+            return None
+        return fn(self, *args, **kwargs)
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+class DataTable(ttk.Frame):
+    """Treeview 包裝：欄位定義、排序、選取回傳。"""
+
+    def __init__(self, master, columns, height=15, on_select=None, show_tree=False):
+        super().__init__(master)
+        self.columns = columns
+        self.show_tree = show_tree
+        self._rows: dict[str, dict] = {}
+        self._sort_key = None
+        self._sort_desc = False
+        self.on_select = on_select
+        if show_tree:
+            # 第一欄作為 Treeview 的 #0（可放縮圖），其餘才是資料欄
+            keys = [c[0] for c in columns[1:]]
+            self._value_keys = keys
+            self.tree = ttk.Treeview(self, columns=keys, show="tree headings", height=height,
+                                     selectmode="browse")
+            self.tree.heading("#0", text=columns[0][1])
+            self.tree.column("#0", width=columns[0][2], anchor="w")
+            cols = columns[1:]
+        else:
+            keys = [c[0] for c in columns]
+            self._value_keys = keys
+            self.tree = ttk.Treeview(self, columns=keys, show="headings", height=height,
+                                     selectmode="browse")
+            cols = columns
+        for key, title, width, anchor in cols:
+            self.tree.heading(key, text=title, command=lambda k=key: self._sort_by(k))
+            self.tree.column(key, width=width, anchor=anchor,
+                             stretch=key in ("name", "filename", "raw_sku"))
+        ysb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.tree.tag_configure("need", background="#FFF7D6")
+        self.tree.tag_configure("neg", foreground="#C00000")
+        self.tree.tag_configure("nontangle", foreground="#7A7A7A")
+        self.tree.tag_configure("changed", background="#FFF7D6")
+        if on_select:
+            self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
+
+    def set_rows(self, rows, image_resolver=None):
+        self._rows = {str(r["iid"]): r for r in rows}
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            values = [r.get(k, "") for k in self._value_keys]
+            tags = tuple(r.get("tags", ()))
+            img = image_resolver(r) if image_resolver else None
+            self.tree.insert("", "end", iid=str(r["iid"]), text=r.get("text", ""),
+                             values=values, tags=tags, image=img or "")
+        self._apply_sort()
+
+    def _sort_by(self, key):
+        self._sort_desc = not self._sort_desc if self._sort_key == key else False
+        self._sort_key = key
+        self._apply_sort()
+
+    def _apply_sort(self):
+        if not self._sort_key:
+            return
+        key = self._sort_key
+
+        def conv(v):
+            try:
+                return (0, float(str(v).replace(",", "")))
+            except ValueError:
+                return (1, str(v))
+
+        items = list(self.tree.get_children())
+        items.sort(key=lambda i: conv(self.tree.set(i, key)) if key else 0,
+                   reverse=self._sort_desc)
+        for idx, iid in enumerate(items):
+            self.tree.move(iid, "", idx)
+
+    def selected(self):
+        sel = self.tree.selection()
+        return self._rows.get(sel[0]) if sel else None
+
+    def clear(self):
+        self._rows = {}
+        self.tree.delete(*self.tree.get_children())
+
+
+class MainWindow(tk.Tk):
+    def __init__(self, db_path: str, base_dir: str):
+        super().__init__()
+        self.store = Store(db_path)
+        self.images = ImageStore(base_dir)
+        self.db_path = db_path
+        self._photos: dict[tuple, ImageTk.PhotoImage] = {}
+        self._img_q: queue.Queue = queue.Queue()
+        self._prefetching = False
+        self.title("Tangle 庫存／採購管理系統 v1.1.1")
+        self.geometry("1400x860")
+        self.minsize(1200, 720)
+        style = ttk.Style(self)
+        try:
+            style.theme_use("vista")
+        except tk.TclError:
+            pass
+        style.configure("Treeview", font=f(), rowheight=38)
+        style.configure("Treeview.Heading", font=f(True))
+        style.configure("TNotebook.Tab", font=f(True, 10), padding=(14, 6))
+
+        self._build_menu()
+        self._build_toolbar()
+        self._build_notebook()
+        self._build_status()
+        self.cloud = CloudSync(self.store, os.path.join(
+            os.path.dirname(os.path.abspath(db_path)) or ".", "cloud.json"))
+        self._mutated()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(400, self._startup_sync)
+        self.start_image_prefetch()
+        self.after(700, self._poll_images)
+
+    # ------------------------------------------------------------ 版面
+    def _build_menu(self):
+        m = tk.Menu(self)
+        file_menu = tk.Menu(m, tearoff=0)
+        file_menu.add_command(label="匯出完整報表（Excel）…", command=self.act_export_all)
+        file_menu.add_separator()
+        file_menu.add_command(label="結束", command=self.destroy)
+        m.add_cascade(label="檔案", menu=file_menu)
+        imp = tk.Menu(m, tearoff=0)
+        imp.add_command(label="匯入初始庫存…", command=lambda: self.act_import("inventory"))
+        imp.add_command(label="匯入已安排訂單…", command=lambda: self.act_import_orders("ALLOCATED"))
+        imp.add_command(label="匯入預購訂單…", command=lambda: self.act_import_orders("PREORDER"))
+        imp.add_command(label="匯入採購單（集運單號）…", command=lambda: self.act_import("purchase"))
+        imp.add_command(label="匯入盤點…", command=lambda: self.act_import("stocktake"))
+        imp.add_command(label="匯入每日出貨表…", command=lambda: self.act_import("shipment"))
+        m.add_cascade(label="匯入", menu=imp)
+        setting_menu = tk.Menu(m, tearoff=0)
+        setting_menu.add_command(label="雲端同步設定（GitHub）…", command=self.act_cloud_settings)
+        setting_menu.add_command(label="立即上傳資料庫到雲端", command=self.act_cloud_push)
+        m.add_cascade(label="設定", menu=setting_menu)
+        help_menu = tk.Menu(m, tearoff=0)
+        help_menu.add_command(label="使用說明", command=self.act_help)
+        help_menu.add_command(label="關於", command=self.act_about)
+        m.add_cascade(label="說明", menu=help_menu)
+        self.config(menu=m)
+
+    def _build_toolbar(self):
+        self.toolbar_buttons = []
+        bar = ttk.Frame(self, padding=(8, 6))
+        bar.pack(fill="x")
+        btns = [
+            ("① 匯入初始庫存", lambda: self.act_import("inventory")),
+            ("② 匯入已安排訂單", lambda: self.act_import_orders("ALLOCATED")),
+            ("③ 匯入預購訂單", lambda: self.act_import_orders("PREORDER")),
+            ("④ 建立／匯入採購單", lambda: self.act_import("purchase")),
+            ("⑤ 盤點", lambda: self.act_import("stocktake")),
+            ("⑥ 匯入每日出貨表", lambda: self.act_import("shipment")),
+        ]
+        for text, cmd in btns:
+            b = ttk.Button(bar, text=text, command=cmd)
+            b.pack(side="left", padx=4)
+            self.toolbar_buttons.append(b)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Button(bar, text="匯出 Excel 報表", command=self.act_export_all).pack(side="left", padx=4)
+        ttk.Button(bar, text="重新整理", command=self.refresh_all).pack(side="left", padx=4)
+        ttk.Button(bar, text="抓取 SKU 圖片", command=self.start_image_prefetch).pack(side="left", padx=4)
+
+    def _build_notebook(self):
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        self.tab_inventory = ttk.Frame(self.nb)
+        self.tab_need = ttk.Frame(self.nb)
+        self.tab_purchase = ttk.Frame(self.nb)
+        self.tab_stocktake = ttk.Frame(self.nb)
+        self.tab_orders = ttk.Frame(self.nb)
+        self.tab_mapping = ttk.Frame(self.nb)
+        self.tab_batches = ttk.Frame(self.nb)
+        for frame, title in ((self.tab_inventory, "SKU 庫存總覽"), (self.tab_need, "預購需求／採購建議"),
+                             (self.tab_purchase, "採購單（集運單號）"), (self.tab_stocktake, "盤點與差異"),
+                             (self.tab_orders, "訂單明細"), (self.tab_mapping, "SKU 對照與設定"),
+                             (self.tab_batches, "匯入紀錄")):
+            self.nb.add(frame, text=title)
+        self._build_inventory_tab()
+        self._build_need_tab()
+        self._build_purchase_tab()
+        self._build_stocktake_tab()
+        self._build_orders_tab()
+        self._build_mapping_tab()
+        self._build_batches_tab()
+
+    def _build_status(self):
+        bar = ttk.Frame(self, padding=(8, 4))
+        bar.pack(fill="x")
+        self.status_var = tk.StringVar(value="就緒")
+        ttk.Label(bar, textvariable=self.status_var, anchor="w").pack(side="left", fill="x", expand=True)
+        self.cloud_var = tk.StringVar(value="")
+        self.cloud_label = ttk.Label(bar, textvariable=self.cloud_var, anchor="e", foreground="#0A5")
+        self.cloud_label.pack(side="right", padx=10)
+        ttk.Label(bar, text=f"資料庫：{self.db_path}", anchor="e", foreground="#666").pack(side="right")
+
+    # ------------------------------------------------------------ 圖片
+    def photo(self, url: str | None, size=THUMB):
+        if not url:
+            return None
+        key = (url, size)
+        if key in self._photos:
+            return self._photos[key]
+        path = self.images.cached(url)
+        if not path:
+            return None
+        try:
+            img = Image.open(path)
+            img.thumbnail(size)
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            ph = ImageTk.PhotoImage(img)
+        except Exception:
+            return None
+        self._photos[key] = ph
+        return ph
+
+    def start_image_prefetch(self):
+        urls = [r["image_url"] for r in self.store.overview()
+                if r["image_url"] and not self.images.cached(r["image_url"])]
+        if not urls:
+            missing = [r["image_url"] for r in self.store.overview() if r["image_url"]]
+            self.status_var.set(f"圖片：已快取 {sum(1 for u in missing if self.images.cached(u))} / "
+                                f"{len(missing)} 張")
+            return
+        if self._prefetching:
+            return
+        self._prefetching = True
+        self.status_var.set(f"正在下載 SKU 圖片（0 / {len(urls)}）…")
+
+        def work():
+            done = 0
+            for u in urls:
+                self.images.fetch(u)
+                done += 1
+                self._img_q.put((done, len(urls)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll_images(self):
+        updated = False
+        last = None
+        while True:
+            try:
+                last = self._img_q.get_nowait()
+            except queue.Empty:
+                break
+            updated = True
+        if updated and last:
+            done, total = last
+            if done >= total:
+                self._prefetching = False
+                self.status_var.set(f"圖片下載完成（{done} 張）")
+                self.refresh_inventory()
+            else:
+                self.status_var.set(f"正在下載 SKU 圖片（{done} / {total}）…")
+                if done % 5 == 0:
+                    self.refresh_inventory()
+        self.after(700, self._poll_images)
+
+    # ------------------------------------------------------------ SKU 總覽
+    def _build_inventory_tab(self):
+        top = ttk.Frame(self.tab_inventory, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="搜尋 SKU").pack(side="left")
+        self.search_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.search_var, width=26).pack(side="left", padx=6)
+        self.search_var.trace_add("write", lambda *_: self.refresh_inventory())
+        self.filter_var = tk.StringVar(value="全部")
+        ttk.Combobox(top, textvariable=self.filter_var, width=16, state="readonly",
+                     values=["全部", "只看有品牌", "只看無品牌", "只看需採購", "只看負庫存"]
+                     ).pack(side="left", padx=6)
+        self.filter_var.trace_add("write", lambda *_: self.refresh_inventory())
+        ttk.Button(top, text="編輯 SKU", command=self.act_edit_sku).pack(side="left", padx=6)
+        ttk.Button(top, text="移除 SKU", command=self.act_purge_sku).pack(side="left", padx=6)
+        ttk.Button(top, text="手動調整庫存", command=self.act_manual_adjust).pack(side="left", padx=6)
+        self.inv_summary = tk.StringVar()
+        ttk.Label(top, textvariable=self.inv_summary, font=f(True)).pack(side="right", padx=8)
+
+        paned = ttk.PanedWindow(self.tab_inventory, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+        left = ttk.Frame(paned)
+        cols = [
+            ("name", "SKU 名稱（含圖片）", 200, "w"),
+            ("code", "代碼", 55, "center"),
+            ("series", "系列", 60, "center"),
+            ("brand", "品牌", 62, "center"),
+            ("stock", "現有庫存", 68, "center"),
+            ("locked", "訂單已鎖", 68, "center"),
+            ("shipped", "已出貨", 58, "center"),
+            ("stocktake_adj", "盤點調整", 60, "center"),
+            ("available", "整倉可用", 68, "center"),
+            ("preorder_demand", "預購需求", 64, "center"),
+            ("in_transit", "在途", 46, "center"),
+            ("need_order", "建議採購", 62, "center"),
+        ]
+        self.inv_table = DataTable(left, cols, height=24, on_select=self._on_sku_select, show_tree=True)
+        self.inv_table.pack(fill="both", expand=True)
+        paned.add(left, weight=3)
+
+        right = ttk.Frame(paned, padding=(10, 4))
+        paned.add(right, weight=1)
+        self.detail_img = ttk.Label(right, text="（無圖片）", anchor="center", width=20)
+        self.detail_img.pack(pady=(6, 4))
+        self.detail_info = tk.Text(right, height=11, width=46, wrap="word", relief="flat",
+                                   background="#F7F7F7", font=f(size=10))
+        self.detail_info.pack(fill="x", pady=4)
+        self.detail_info.configure(state="disabled")
+        ttk.Label(right, text="SKU 別名（外部字串 → 本 SKU）", font=f(True, 9)).pack(anchor="w", pady=(6, 2))
+        self.alias_list = tk.Listbox(right, height=5, font=f(size=9), activestyle="none")
+        self.alias_list.pack(fill="x")
+        ttk.Label(right, text="庫存流水", font=f(True, 9)).pack(anchor="w", pady=(8, 2))
+        self.ledger_table = DataTable(
+            right,
+            [("ts", "時間", 150, "center"), ("kind_text", "類型", 90, "w"),
+             ("qty", "數量", 60, "center"), ("ref", "單號／批次", 110, "w")],
+            height=8)
+        self.ledger_table.pack(fill="both", expand=True)
+
+    def _on_sku_select(self, row):
+        if not row:
+            return
+        sku_id = row["id"]
+        self.detail_info.configure(state="normal")
+        self.detail_info.delete("1.0", "end")
+        lines = [
+            f"代碼：{row['code']}",
+            f"名稱：{row['name']}",
+            f"系列：{row['series']}",
+                f"品牌：{row['brand'] or '（無）'}",
+            f"初始 {row['init_qty']}｜到貨 {row['purchase_in']}｜盤點調整 {row['stocktake_adj']:+d}"
+            f"｜已出貨 {row['shipped']}",
+            f"現有庫存：{row['stock']}　訂單已鎖：{row['locked']}　整倉可用：{row['available']}",
+            f"預購需求：{row['preorder_demand']}　在途採購：{row['in_transit']}"
+            f"　建議採購：{row['need_order']}",
+            f"圖片：{'已快取' if self.images.cached(row['image_url']) else ('有連結，未下載' if row['image_url'] else '無')}",
+        ]
+        if row["note"]:
+            lines.append(f"備註：{row['note']}")
+        self.detail_info.insert("1.0", "\n".join(lines))
+        self.detail_info.configure(state="disabled")
+        ph = self.photo(row["image_url"], DETAIL_THUMB)
+        self.detail_img.configure(image=ph or "", text="" if ph else "（無圖片）")
+        aliases = [a["raw_name"] for a in self.store.aliases_of(sku_id)]
+        self.alias_list.delete(0, "end")
+        for a in aliases:
+            self.alias_list.insert("end", a)
+        led = self.store.ledger_rows(sku_id, limit=60)
+        self.ledger_table.set_rows([{"iid": str(r["id"]), "ts": r["ts"], "kind_text": r["kind_text"],
+                                     "qty": r["qty"], "ref": r["ref"] or ""} for r in led])
+
+    def refresh_inventory(self):
+        rows = self.store.overview()
+        kw = self.search_var.get().strip().lower()
+        flt = self.filter_var.get()
+        out = []
+        for r in rows:
+            if kw and kw not in r["name"].lower() and kw not in r["code"].lower() \
+                    and kw not in (r["image_url"] or "").lower():
+                continue
+            if flt == "只看有品牌" and not r["is_tangle"]:
+                continue
+            if flt == "只看無品牌" and r["is_tangle"]:
+                continue
+            if flt == "只看需採購" and r["need_order"] <= 0:
+                continue
+            if flt == "只看負庫存" and r["stock"] >= 0:
+                continue
+            tags = []
+            if r["need_order"] > 0:
+                tags.append("need")
+            if r["stock"] < 0:
+                tags.append("neg")
+            if not r["is_tangle"]:
+                tags.append("nontangle")
+            out.append({
+                "iid": str(r["id"]), "id": r["id"], "text": r["name"], "name": r["name"],
+                "code": r["code"], "series": r["series"],
+                "brand": r["brand"] or "—", "is_tangle": r["is_tangle"],
+                "init_qty": r["init_qty"], "purchase_in": r["purchase_in"],
+                "stocktake_adj": r["stocktake_adj"], "shipped": r["shipped"],
+                "stock": r["stock"], "locked": r["locked"], "available": r["available"],
+                "preorder_demand": r["preorder_demand"],
+                "in_transit": r["in_transit"], "need_order": r["need_order"],
+                "image_url": r["image_url"], "note": r["note"], "tags": tuple(tags),
+                "alloc_qty": r["alloc_qty"],
+            })
+        self.inv_table.set_rows(out, image_resolver=lambda r: self.photo(r["image_url"]))
+        if out and not self.inv_table.tree.selection():
+            first = str(out[0]["iid"])
+            if self.inv_table.tree.exists(first):
+                self.inv_table.tree.selection_set(first)
+                self._on_sku_select(out[0])
+        st = self.store.stats()
+        self.inv_summary.set(
+            f"SKU {st['sku_count']}｜現有庫存 {st['stock_total']} 件｜訂單已鎖 {st['locked_total']} 件"
+            f"｜整倉可用 {st['available_total']} 件｜預購需求 {st['demand_total']} 件"
+            f"｜建議採購 {st['need_total']} 件")
+
+    # ------------------------------------------------------------ 預購需求
+    def _build_need_tab(self):
+        top = ttk.Frame(self.tab_need, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Button(top, text="依建議建立採購單", command=self.act_purchase_from_suggest).pack(side="left")
+        ttk.Button(top, text="匯出採購需求", command=lambda: self.act_export_all()).pack(side="left", padx=6)
+        self.need_summary = tk.StringVar()
+        ttk.Label(top, textvariable=self.need_summary, font=f(True)).pack(side="right", padx=8)
+        cols = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 320, "w"),
+                ("brand", "品牌", 80, "center"), ("demand", "預購需求", 90, "center"),
+                ("available", "整倉可用", 90, "center"),
+                ("in_transit", "在途採購", 90, "center"), ("suggest", "建議採購", 90, "center"),
+                ("order_count", "訂單數", 80, "center")]
+        self.need_table = DataTable(self.tab_need, cols, height=26)
+        self.need_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def refresh_need(self):
+        rows = self.store.purchase_need()
+        self.need_table.set_rows([{
+            "iid": str(r["sku_id"]), "code": r["code"], "name": r["name"], "brand": r["brand"],
+            "demand": r["demand"], "available": r["available"],
+            "in_transit": r["in_transit"], "suggest": r["suggest"],
+            "order_count": r["order_count"], "tags": ("need",) if r["suggest"] > 0 else (),
+        } for r in rows])
+        self.need_summary.set(f"需採購 SKU {sum(1 for r in rows if r['suggest'] > 0)} 種／"
+                              f"合計 {sum(r['suggest'] for r in rows)} 件")
+
+    # ------------------------------------------------------------ 採購單
+    def _build_purchase_tab(self):
+        top = ttk.Frame(self.tab_purchase, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Button(top, text="新增採購單", command=self.act_new_purchase).pack(side="left")
+        ttk.Button(top, text="標記所選集運單到貨", command=self.act_receive).pack(side="left", padx=6)
+        ttk.Button(top, text="匯出所選採購單", command=self.act_export_purchase).pack(side="left", padx=6)
+        ttk.Button(top, text="匯入採購 Excel", command=lambda: self.act_import("purchase")).pack(side="left")
+        self.purchase_summary = tk.StringVar()
+        ttk.Label(top, textvariable=self.purchase_summary, font=f(True)).pack(side="right", padx=8)
+
+        paned = ttk.PanedWindow(self.tab_purchase, orient="vertical")
+        paned.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        up = ttk.Frame(paned)
+        cols = [("consolidation_no", "集運單號", 180, "w"), ("lines", "SKU 種數", 90, "center"),
+                ("qty", "總數量", 90, "center"), ("received_lines", "已到貨行", 90, "center"),
+                ("created_at", "建立時間", 150, "center")]
+        self.purchase_table = DataTable(up, cols, height=10, on_select=self._on_cons_select)
+        self.purchase_table.pack(fill="both", expand=True)
+        paned.add(up, weight=1)
+        down = ttk.Frame(paned)
+        cols2 = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 340, "w"),
+                 ("qty", "數量", 80, "center"), ("status_text", "狀態", 120, "center"),
+                 ("created_at", "建立時間", 150, "center"), ("received_at", "到貨時間", 150, "center")]
+        self.purchase_items = DataTable(down, cols2, height=10)
+        self.purchase_items.pack(fill="both", expand=True)
+        paned.add(down, weight=1)
+
+    def _on_cons_select(self, row):
+        if not row:
+            return
+        items = self.store.purchase_rows(row["consolidation_no"])
+        self.purchase_items.set_rows([{
+            "iid": str(r["id"]), "code": r["code"], "name": r["name"], "qty": r["qty"],
+            "status_text": r["status_text"], "created_at": r["created_at"],
+            "received_at": r["received_at"] or "",
+        } for r in items])
+
+    def refresh_purchase(self):
+        groups = self.store.consolidation_groups()
+        self.purchase_table.set_rows([{
+            "iid": g["consolidation_no"], "consolidation_no": g["consolidation_no"],
+            "lines": g["lines"], "qty": g["qty"], "received_lines": g["received_lines"],
+            "created_at": g["created_at"],
+        } for g in groups])
+        self.purchase_summary.set(f"採購單 {len(groups)} 張／合計 {sum(g['qty'] for g in groups)} 件")
+        if groups:
+            first = groups[0]["consolidation_no"]
+            if self.purchase_table.tree.exists(first):
+                self.purchase_table.tree.selection_set(first)
+
+    # ------------------------------------------------------------ 盤點
+    def _build_stocktake_tab(self):
+        top = ttk.Frame(self.tab_stocktake, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Button(top, text="匯入盤點 Excel", command=lambda: self.act_import("stocktake")).pack(side="left")
+        ttk.Button(top, text="手動盤點", command=self.act_manual_stocktake).pack(side="left", padx=6)
+        ttk.Button(top, text="匯出盤點差異", command=self.act_export_all).pack(side="left")
+        self.stocktake_summary = tk.StringVar()
+        ttk.Label(top, textvariable=self.stocktake_summary, font=f(True)).pack(side="right", padx=8)
+        cols = [("ts", "盤點時間", 150, "center"), ("label", "盤點批次", 160, "w"),
+                ("code", "代碼", 80, "center"), ("name", "SKU 名稱", 300, "w"),
+                ("counted", "盤點數量", 90, "center"), ("book", "帳面數量", 90, "center"),
+                ("diff", "差異", 80, "center")]
+        self.stocktake_table = DataTable(self.tab_stocktake, cols, height=26)
+        self.stocktake_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def refresh_stocktake(self):
+        rows = self.store.stocktake_history()
+        self.stocktake_table.set_rows([{
+            "iid": f"{r['ts']}-{r['sku_id']}", "ts": r["ts"], "label": r["label"],
+            "code": r["code"], "name": r["name"], "counted": r["counted"], "book": r["book"],
+            "diff": f"{r['diff']:+d}" if r["diff"] else 0,
+            "tags": ("changed",) if r["diff"] else (),
+        } for r in rows])
+        batches = {r["label"] for r in rows}
+        changed = sum(1 for r in rows if r["diff"])
+        self.stocktake_summary.set(f"盤點紀錄 {len(rows)} 筆／批次 {len(batches)} 次／有差異 {changed} 筆")
+
+    # ------------------------------------------------------------ 訂單明細
+    def _build_orders_tab(self):
+        top = ttk.Frame(self.tab_orders, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="篩選").pack(side="left")
+        self.order_kind_var = tk.StringVar(value="全部")
+        cb = ttk.Combobox(top, textvariable=self.order_kind_var, width=12, state="readonly",
+                          values=["全部", "已安排", "預購"])
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_orders())
+        ttk.Label(top, text="訂單號／SKU").pack(side="left", padx=(10, 0))
+        self.order_search_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.order_search_var, width=24).pack(side="left", padx=6)
+        self.order_search_var.trace_add("write", lambda *_: self.refresh_orders())
+        self.order_summary = tk.StringVar()
+        ttk.Label(top, textvariable=self.order_summary, font=f(True)).pack(side="right", padx=8)
+        cols = [("order_no", "訂單號", 170, "w"), ("kind_text", "類型", 70, "center"),
+                ("raw_sku", "原始 SKU 字串", 300, "w"), ("name", "對應 SKU", 220, "w"),
+                ("qty", "數量", 60, "center"), ("imported_at", "匯入時間", 140, "center")]
+        self.order_table = DataTable(self.tab_orders, cols, height=26)
+        self.order_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def refresh_orders(self):
+        kw = self.order_search_var.get().strip().lower()
+        if self.order_kind_var.get() == "每日出貨":
+            rows = self.store.shipment_rows()
+            if kw:
+                rows = [r for r in rows if kw in r["order_no"].lower()
+                        or kw in r["raw_sku"].lower() or kw in r["name"].lower()]
+            self.order_table.set_rows([{
+                "iid": f"S{r['id']}", "order_no": r["order_no"],
+                "kind_text": "出貨（超出鎖定）" if r["status"] == "OVER" else "出貨",
+                "raw_sku": r["raw_sku"], "name": r["name"], "qty": r["qty"],
+                "imported_at": r["imported_at"],
+                "tags": ("need",) if r["status"] == "OVER" else (),
+            } for r in rows])
+            self.order_summary.set(f"每日出貨 {len(rows)} 筆／{sum(r['qty'] for r in rows)} 件"
+                                   f"（已依訂單號＋SKU 去重，不重複扣）")
+            return
+        kind = {"已安排": "ALLOCATED", "預購": "PREORDER"}.get(self.order_kind_var.get())
+        rows = self.store.order_rows(kind)
+        if kw:
+            rows = [r for r in rows if kw in r["order_no"].lower() or kw in r["raw_sku"].lower()
+                    or kw in r["name"].lower()]
+        self.order_table.set_rows([{
+            "iid": str(r["id"]), "order_no": r["order_no"], "kind_text": r["kind_text"],
+            "raw_sku": r["raw_sku"], "name": r["name"], "qty": r["qty"],
+            "imported_at": r["imported_at"],
+        } for r in rows])
+        st = self.store.stats()
+        self.order_summary.set(f"已安排 {st['orders_allocated']} 筆／預購 {st['orders_preorder']} 筆"
+                               f"（已依訂單號＋SKU 去重）")
+
+    # ------------------------------------------------------------ 對照與設定
+    def _build_mapping_tab(self):
+        sub = ttk.Notebook(self.tab_mapping)
+        sub.pack(fill="both", expand=True, padx=6, pady=6)
+        page_alias = ttk.Frame(sub)
+        page_ignore = ttk.Frame(sub)
+        sub.add(page_alias, text="SKU 對照表")
+        sub.add(page_ignore, text="忽略清單（非 Tangle／扭扭樂）")
+        self.mapping_sub = sub
+
+        top = ttk.Frame(page_alias, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Label(page_alias, text="待確認對照（自動建立但疑似既有 SKU）",
+                  font=f(True)).pack(anchor="w", padx=8, pady=(8, 2))
+        cols = [("raw_name", "原始 SKU 字串", 340, "w"), ("sku_name", "目前指向", 220, "w"),
+                ("cand_name", "建議合併到", 220, "w"), ("cand_score", "相似度", 80, "center")]
+        self.pending_table = DataTable(page_alias, cols, height=5)
+        self.pending_table.pack(fill="x", padx=6)
+        bar = ttk.Frame(page_alias, padding=(6, 4))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="合併到建議 SKU", command=self.act_merge_pending).pack(side="left")
+        ttk.Label(bar, text="手動指定").pack(side="left", padx=(18, 4))
+        self.map_sku_var = tk.StringVar()
+        self.map_combo = ttk.Combobox(bar, textvariable=self.map_sku_var, width=46, state="readonly")
+        self.map_combo.pack(side="left")
+        ttk.Button(bar, text="套用對照", command=self.act_apply_mapping).pack(side="left", padx=6)
+
+        ttk.Label(page_alias, text="全部別名對照表", font=f(True)).pack(anchor="w", padx=8, pady=(10, 0))
+        bar2 = ttk.Frame(page_alias, padding=(6, 4))
+        bar2.pack(fill="x")
+        ttk.Label(bar2, text="搜尋").pack(side="left")
+        self.alias_search_var = tk.StringVar()
+        ttk.Entry(bar2, textvariable=self.alias_search_var, width=30).pack(side="left", padx=6)
+        self.alias_search_var.trace_add("write", lambda *_: self.refresh_mapping())
+        cols2 = [("raw_name", "原始 SKU 字串", 380, "w"), ("name", "對應 SKU", 240, "w"),
+                 ("code", "代碼", 80, "center"), ("source", "來源", 90, "center")]
+        self.alias_table = DataTable(page_alias, cols2, height=12)
+        self.alias_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+        ttk.Label(page_ignore, text="已忽略的 SKU（非 Tangle／扭扭樂，匯入時直接跳過）",
+                  font=f(True)).pack(anchor="w", padx=8, pady=(10, 4))
+        bar3 = ttk.Frame(page_ignore, padding=(6, 4))
+        bar3.pack(fill="x")
+        ttk.Button(bar3, text="移除非 Tangle／扭扭樂 SKU",
+                   command=self.act_purge_non_tangle).pack(side="left")
+        ttk.Button(bar3, text="從忽略清單移除所選（恢復成可匯入）",
+                   command=self.act_restore_ignore).pack(side="left", padx=8)
+        cols3 = [("raw_name", "SKU 字串", 380, "w"), ("reason", "原因", 420, "w"),
+                 ("created_at", "加入時間", 150, "center")]
+        self.ignore_table = DataTable(page_ignore, cols3, height=20)
+        self.ignore_table.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+
+    def refresh_mapping(self):
+        pend = self.store.pending_aliases()
+        self.pending_table.set_rows([{
+            "iid": str(p["alias_id"]), "raw_name": p["raw_name"], "sku_name": p["sku_name"],
+            "cand_name": p["cand_name"], "cand_score": f"{p['cand_score']:.2f}",
+        } for p in pend])
+        kw = self.alias_search_var.get().strip().lower()
+        rows = self.store.all_aliases()
+        if kw:
+            rows = [r for r in rows if kw in r["raw_name"].lower() or kw in r["name"].lower()]
+        self.alias_table.set_rows([{
+            "iid": str(r["id"]), "raw_name": r["raw_name"], "name": r["name"], "code": r["code"],
+            "source": {"seed": "內建對照", "auto": "自動建立", "manual": "手動"}.get(r["source"], r["source"]),
+        } for r in rows])
+        names = [f"{r['code']} {r['name']}" for r in self.store.overview()]
+        self.map_combo.configure(values=names)
+        self.ignore_table.set_rows([{
+            "iid": r["raw_name"], "raw_name": r["raw_name"], "reason": r["reason"] or "",
+            "created_at": r["created_at"],
+        } for r in self.store.ignore_list()])
+
+    # ------------------------------------------------------------ 匯入紀錄
+    def _build_batches_tab(self):
+        top = ttk.Frame(self.tab_batches, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Button(top, text="復原所選批次", command=self.act_undo_batch).pack(side="left")
+        ttk.Label(top, text="（復原會刪除該批次匯入的訂單、流水與採購明細）").pack(side="left", padx=8)
+        cols = [("id", "批次", 60, "center"), ("kind_text", "類型", 100, "center"),
+                ("filename", "檔名", 380, "w"), ("imported_at", "匯入時間", 150, "center"),
+                ("rows_total", "總列數", 80, "center"), ("rows_new", "新增", 70, "center"),
+                ("rows_dup", "重複略過", 90, "center"), ("rows_skipped", "其他略過", 90, "center")]
+        self.batch_table = DataTable(self.tab_batches, cols, height=26)
+        self.batch_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def refresh_batches(self):
+        self.batch_table.set_rows([{
+            "iid": str(r["id"]), "id": r["id"], "kind_text": r["kind_text"],
+            "filename": r["filename"], "imported_at": r["imported_at"],
+            "rows_total": r["rows_total"], "rows_new": r["rows_new"], "rows_dup": r["rows_dup"],
+            "rows_skipped": r["rows_skipped"],
+        } for r in self.store.batches()])
+
+    # ------------------------------------------------------------ 動作
+    def refresh_all(self):
+        self.refresh_inventory()
+        self.refresh_need()
+        self.refresh_purchase()
+        self.refresh_stocktake()
+        self.refresh_orders()
+        self.refresh_mapping()
+        self.refresh_batches()
+
+    @write_action
+    def act_import(self, action: str):
+        path = filedialog.askopenfilename(
+            title="選擇 Excel 檔", filetypes=[("Excel 活頁簿", "*.xlsx *.xlsm"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        self._import_path(path, action, preset_kind=None)
+
+    @write_action
+    def act_import_orders(self, kind: str):
+        path = filedialog.askopenfilename(
+            title="選擇訂單 Excel 檔",
+            filetypes=[("Excel 活頁簿", "*.xlsx *.xlsm"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        self._import_path(path, "orders", preset_kind=kind)
+
+    def _import_path(self, path: str, action: str, preset_kind: str | None):
+        try:
+            sheet = excelio.read_sheet(path)
+        except Exception as exc:
+            messagebox.showerror("無法讀取檔案", f"{exc}\n\n{path}")
+            return
+        dlg = ImportPreviewDialog(self, path, sheet, action)
+        if preset_kind:
+            dlg.kind_var.set(preset_kind)
+        opts = dlg.show()
+        if not opts:
+            self.status_var.set("已取消匯入")
+            return
+        ship_rep = None
+        try:
+            if action == "inventory":
+                rep = self.store.import_inventory(path, reset=opts["reset"])
+                msg = (f"初始庫存匯入完成\n\nSKU 筆數：{rep['skus']}\n數量合計：{rep['qty_total']}\n"
+                       f"略過列數：{rep['skipped']}")
+            elif action == "orders":
+                rep = self.store.import_orders(path, opts["kind"])
+                msg = (f"訂單匯入完成（{ORDER_KIND_TEXT[rep['kind']]}）\n\n"
+                       f"新增明細：{rep['new']} 筆\n重複略過：{rep['dup']} 筆\n"
+                       f"無法解析略過：{rep['skipped']} 筆")
+                if rep["new_skus"]:
+                    msg += "\n\n新 SKU（已加入 SKU 列表）：\n" + "\n".join(f"・{x}" for x in rep["new_skus"][:15])
+            elif action == "purchase":
+                rep = self.store.import_purchase(path)
+                msg = (f"採購單匯入完成\n\n新增明細：{rep['new']} 筆\n"
+                       f"同集運單號合併：{rep['dup']} 筆\n略過：{rep['skipped']} 筆")
+            elif action == "stocktake":
+                rep = self.store.import_stocktake(path, label=opts["label"] or None)
+                msg = (f"盤點匯入完成\n\n批次：{rep['label']}\n套用 SKU：{rep['lines']} 筆\n"
+                       f"與帳面有差異：{rep['changed']} 筆\n略過：{len(rep['skipped'])} 筆")
+            elif action == "shipment":
+                ship_rep = self.store.import_shipments(path)
+                msg = (f"每日出貨匯入：相符 {ship_rep['ok']} 筆／{ship_rep['qty']} 件，"
+                       f"重複 {ship_rep['dup']} 筆，錯誤 {len(ship_rep['errors'])} 筆")
+            else:
+                return
+        except Exception as exc:
+            messagebox.showerror("匯入失敗", str(exc))
+            return
+        self._mutated()
+        self.status_var.set(msg.splitlines()[0])
+        if ship_rep is not None:
+            ShipmentResultDialog(self, ship_rep).show()
+        else:
+            messagebox.showinfo("匯入結果", msg)
+        self.nb.select(self._tab_for(action))
+
+    def _tab_for(self, action: str):
+        return {"inventory": self.tab_inventory, "orders": self.tab_orders,
+                "purchase": self.tab_purchase, "stocktake": self.tab_stocktake,
+                "shipment": self.tab_orders}[action]
+
+    @write_action
+    def act_new_purchase(self):
+        res = PurchaseDialog(self, self.store).show()
+        if not res:
+            return
+        self.store.add_purchase(res["consolidation_no"], res["items"])
+        if res["receive"]:
+            got = self.store.receive_purchase(res["consolidation_no"])
+            messagebox.showinfo("採購單建立", f"集運單號 {res['consolidation_no']} 已建立並標記到貨，"
+                                            f"入庫 {got['qty']} 件。")
+        self._mutated()
+        self.nb.select(self.tab_purchase)
+
+    @write_action
+    def act_purchase_from_suggest(self):
+        preset = {r["sku_id"]: r["suggest"] for r in self.store.purchase_need() if r["suggest"] > 0}
+        if not preset:
+            messagebox.showinfo("沒有需求", "目前沒有建議採購的 SKU。")
+            return
+        res = PurchaseDialog(self, self.store, preset=preset).show()
+        if not res:
+            return
+        self.store.add_purchase(res["consolidation_no"], res["items"])
+        if res["receive"]:
+            self.store.receive_purchase(res["consolidation_no"])
+        self._mutated()
+        self.nb.select(self.tab_purchase)
+
+    @write_action
+    def act_receive(self):
+        row = self.purchase_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在採購單列表選擇一張採購單。")
+            return
+        cons = row["consolidation_no"]
+        if not messagebox.askyesno("確認到貨", f"將集運單號 {cons} 尚未到貨的明細標記為已到貨並寫入庫存？"):
+            return
+        got = self.store.receive_purchase(cons)
+        self._mutated()
+        messagebox.showinfo("已到貨", f"{cons}：{got['lines']} 個 SKU 已入庫，合計 {got['qty']} 件。")
+
+    def act_export_purchase(self):
+        row = self.purchase_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先選擇一張採購單。")
+            return
+        cons = row["consolidation_no"]
+        path = filedialog.asksaveasfilename(
+            defaultextension=".xlsx", initialfile=f"採購單_{cons}.xlsx",
+            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        excelio.export_purchase_order(path, self.store, cons)
+        self.status_var.set(f"已匯出採購單：{path}")
+        messagebox.showinfo("匯出完成", f"已匯出：\n{path}")
+
+    def act_export_all(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".xlsx",
+            initialfile=f"Tangle庫存報表_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        excelio.export_workbook(path, self.store)
+        self.status_var.set(f"已匯出報表：{path}")
+        messagebox.showinfo("匯出完成", f"已匯出 6 個工作表：\n{path}")
+
+    @write_action
+    def act_manual_stocktake(self):
+        res = StocktakeDialog(self, self.store).show()
+        if not res:
+            return
+        rep = self.store.apply_stocktake(res["ts"], res["items"], res["label"])
+        self._mutated()
+        messagebox.showinfo(
+            "盤點已套用",
+            f"批次：{rep['label']}\n盤點時間：{rep['ts']}\nSKU：{rep['lines']} 筆\n"
+            f"與帳面不同：{rep['changed']} 筆\n（差異已記錄，可在「盤點與差異」查詢）")
+        self.nb.select(self.tab_stocktake)
+
+    @write_action
+    def act_edit_sku(self):
+        row = self.inv_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在 SKU 列表選擇一筆。")
+            return
+        if SkuEditDialog(self, self.store, row["id"]).show():
+            self._mutated()
+
+    @write_action
+    def act_purge_sku(self):
+        row = self.inv_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在 SKU 列表選擇一筆。")
+            return
+        if not messagebox.askyesno(
+                "確認移除 SKU",
+                f"要移除「{row['code']} {row['name']}」嗎？\n\n"
+                "會一併刪除它的訂單明細、庫存流水、採購與出貨紀錄。\n"
+                "移除後會列入忽略清單，之後匯入的同名 SKU 會自動跳過。"):
+            return
+        rep = self.store.purge_sku(row["id"])
+        self._mutated()
+        messagebox.showinfo("已移除", f"已移除 {rep.get('name', '')}。")
+
+    @write_action
+    def act_purge_non_tangle(self):
+        rows = self.store.non_tangle_skus()
+        if not rows:
+            messagebox.showinfo("沒有可移除的 SKU", "目前所有 SKU 都有品牌，沒有非 Tangle／扭扭樂的商品。")
+            return
+        preview = "\n".join(f"・{r['code']} {r['name']}" for r in rows[:20])
+        more = f"\n…另有 {len(rows) - 20} 筆" if len(rows) > 20 else ""
+        if not messagebox.askyesno(
+                "確認移除非 Tangle／扭扭樂 SKU",
+                f"將移除 {len(rows)} 個 SKU，並一併刪除它們的訂單明細、庫存流水、採購與出貨紀錄：\n\n"
+                f"{preview}{more}\n\n"
+                "移除後會列入「忽略清單」，之後匯入的 Excel 若再出現同樣 SKU 會自動跳過。\n"
+                "此動作無法復原，建議先「匯出 Excel 報表」備份。"):
+            return
+        rep = self.store.purge_non_tangle()
+        self._mutated()
+        messagebox.showinfo(
+            "已移除",
+            f"移除 {rep['count']} 個 SKU。\n"
+            f"連帶刪除訂單明細 {rep['orders']} 筆、庫存流水 {rep['ledger']} 筆。")
+
+    @write_action
+    def act_restore_ignore(self):
+        row = self.ignore_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在忽略清單選擇一筆。")
+            return
+        if not messagebox.askyesno("取消忽略", f"讓「{row['raw_name']}」之後可以再被匯入？"):
+            return
+        self.store.remove_ignore(row["raw_name"])
+        self._mutated()
+
+    @write_action
+    def act_manual_adjust(self):
+        row = self.inv_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在 SKU 列表選擇一筆。")
+            return
+        qty = simpledialog.askinteger("手動調整", f"{row['name']}\n輸入調整數量（可為負數）：",
+                                      parent=self)
+        if qty is None:
+            return
+        reason = simpledialog.askstring("調整原因", "請輸入原因（會寫入流水）：", parent=self)
+        if reason is None:
+            return
+        self.store.manual_adjust(row["id"], qty, reason)
+        self._mutated()
+
+    @write_action
+    def act_merge_pending(self):
+        row = self.pending_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先選擇一筆待確認對照。")
+            return
+        pend = {str(p["alias_id"]): p for p in self.store.pending_aliases()}
+        p = pend.get(str(row["iid"]))
+        if not p:
+            return
+        if not messagebox.askyesno("確認合併",
+                                   f"把「{p['raw_name']}」從「{p['sku_name']}」合併到「{p['cand_name']}」？\n"
+                                   "訂單、庫存流水、採購明細都會一起移轉。"):
+            return
+        self.store.merge_sku(p["sku_id"], p["cand_id"])
+        self._mutated()
+
+    @write_action
+    def act_apply_mapping(self):
+        row = self.pending_table.selected() or self.alias_table.selected()
+        if not row or not self.map_sku_var.get():
+            messagebox.showinfo("請選擇", "請選擇要對照的原始 SKU，並指定目標 SKU。")
+            return
+        label = self.map_sku_var.get()
+        sku_id = getattr(self.store, "_label_map", {}).get(label)
+        if sku_id is None:
+            sku_id = self.store.sku_label_map().get(label)
+        if sku_id is None:
+            messagebox.showerror("找不到 SKU", "請重新選擇目標 SKU。")
+            return
+        raw = row.get("raw_name")
+        self.store.set_alias(raw, sku_id, "manual")
+        self._mutated()
+
+    @write_action
+    def act_undo_batch(self):
+        row = self.batch_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先選擇要復原的匯入批次。")
+            return
+        if not messagebox.askyesno("確認復原", f"復原批次 #{row['id']}（{row['filename']}）？\n"
+                                             "此批匯入的訂單、庫存流水與採購明細會被刪除。"):
+            return
+        self.store.delete_batch(int(row["id"]))
+        self._mutated()
+
+    # ------------------------------------------------------------ 雲端同步
+    def _refresh_cloud_status(self):
+        cloud = getattr(self, "cloud", None)
+        if cloud is None:
+            return
+        self.cloud_var.set(cloud.status_text())
+        self.cloud_label.configure(
+            foreground="#C00000" if (cloud.readonly or cloud.last_error) else "#0A5")
+
+    def _can_write(self) -> bool:
+        cloud = getattr(self, "cloud", None)
+        if cloud and cloud.readonly:
+            holder = cloud.lock_holder or "其他辦公室"
+            messagebox.showwarning(
+                "唯讀模式",
+                f"目前由「{holder}」在作業，為避免互相覆蓋資料，\n"
+                "這台電腦暫時只能查詢。等對方關閉程式（或 45 分鐘後鎖過期）即可恢復作業。")
+            return False
+        return True
+
+    def _mutated(self, msg: str = "sync: 更新資料庫"):
+        self.refresh_all()
+        cloud = getattr(self, "cloud", None)
+        if cloud and cloud.enabled and not cloud.readonly:
+            self.status_var.set("已更新，正在上傳到雲端…")
+            cloud.push_async(msg, on_done=lambda rep: self.after(0, lambda: self._after_push(rep)))
+        self._refresh_cloud_status()
+
+    def _after_push(self, rep):
+        self._refresh_cloud_status()
+        act = rep.get("action")
+        if act == "pushed":
+            self.status_var.set(f"已同步到雲端（commit {rep.get('commit', '')}）")
+        elif act == "conflict":
+            self.status_var.set("雲端同步衝突：本機變更未上傳")
+            messagebox.showwarning(
+                "雲端同步衝突",
+                "別的辦公室剛更新了資料庫，這次的本機變更沒有上傳（避免覆蓋別人）。\n\n"
+                f"本機版本已另存備份：\n{rep.get('conflict_copy')}\n\n"
+                "請重新開啟程式（會先下載最新版），再重新做這次的操作。")
+        elif act == "blocked":
+            self.status_var.set("唯讀模式：未上傳")
+        elif act == "error":
+            self.status_var.set(f"雲端同步失敗：{rep.get('reason')}")
+
+    def _startup_sync(self):
+        cloud = self.cloud
+        self._refresh_cloud_status()
+        if not cloud.enabled:
+            return
+        self.status_var.set("正在與雲端同步…")
+
+        def work():
+            rep = cloud.startup_sync()
+            self.after(0, lambda: self._after_startup(rep))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_startup(self, rep):
+        self.refresh_all()
+        self._refresh_cloud_status()
+        cloud = self.cloud
+        pull = rep.get("pull", {}) or {}
+        if pull.get("action") == "pulled":
+            kb = pull.get("bytes", 0) // 1024
+            self.status_var.set(f"已從雲端下載最新資料庫（{kb} KB）")
+        elif pull.get("action") == "conflict":
+            self.status_var.set("雲端有更新，但本機也有未上傳變更")
+            yes = messagebox.askyesno(
+                "雲端有其他更新",
+                "雲端資料比你上次同步的版本新，而這台電腦也有未上傳的變更。\n\n"
+                "要「先上傳本機版本」嗎？\n"
+                "選『是』＝上傳本機（雲端舊資料會被這次上傳取代）\n"
+                "選『否』＝下載雲端版本（本機會先自動備份）")
+            try:
+                if yes:
+                    r = cloud.push("sync: 本機優先上傳")
+                    if r.get("action") == "conflict":
+                        messagebox.showwarning("仍無法上傳", r.get("reason", ""))
+                else:
+                    r = cloud.pull(force=True)
+                    if r.get("action") == "pulled":
+                        self.refresh_all()
+                        messagebox.showinfo("已下載", "已採用雲端版本（本機原檔已備份在 backups 資料夾）。")
+            except Exception as exc:
+                messagebox.showerror("同步失敗", str(exc))
+        elif pull.get("action") == "error":
+            messagebox.showwarning("雲端同步失敗", pull.get("reason", ""))
+
+        if rep.get("lock") is False or cloud.readonly:
+            self._set_readonly(True)
+            holder = cloud.lock_holder or "其他辦公室"
+            messagebox.showwarning(
+                "唯讀模式",
+                f"目前由「{holder}」作業中，這台先以唯讀開啟。\n"
+                "可以查詢、匯出，但不能匯入或修改。")
+        else:
+            self._set_readonly(False)
+
+    def _set_readonly(self, flag: bool):
+        state = "disabled" if flag else "normal"
+        for b in getattr(self, "toolbar_buttons", []):
+            try:
+                b.configure(state=state)
+            except Exception:
+                pass
+        self.cloud_var.set(self.cloud.status_text())
+
+    def act_cloud_settings(self):
+        res = CloudSettingsDialog(self, self.cloud).show()
+        if not res:
+            return
+        self.cloud.save_config(**res)
+        self._refresh_cloud_status()
+        if self.cloud.enabled:
+            self.status_var.set("已儲存雲端設定，正在同步…")
+            self.cloud.readonly = False
+            self._startup_sync()
+        else:
+            self.status_var.set("已關閉雲端同步（本機模式）")
+        self._set_readonly(False)
+
+    def act_cloud_push(self):
+        if not self.cloud.enabled:
+            messagebox.showinfo("未啟用", "請先在「設定 → 雲端同步設定」填入 repo 與 token。")
+            return
+        try:
+            rep = self.cloud.push("sync: 手動上傳")
+        except Exception as exc:
+            messagebox.showerror("上傳失敗", str(exc))
+            return
+        self._after_push(rep)
+        if rep.get("action") == "pushed":
+            messagebox.showinfo("已上傳", f"資料庫已上傳到 {self.cloud.cfg['repo']}。")
+
+    def _on_close(self):
+        try:
+            self.cloud.close()
+        except Exception:
+            pass
+        self.destroy()
+
+    def act_help(self):
+        messagebox.showinfo(
+            "使用說明",
+            "標準作業流程：\n\n"
+            "① 匯入初始庫存（品名SKU + 數量）——建立 SKU 列表與起始庫存。\n"
+            "② 匯入已安排訂單——訂單內的 SKU 數量成為「訂單已鎖」（依訂單號＋SKU 去重）。\n"
+            "③ 匯入預購訂單——只計算有品牌商品的需求，並得出需採購數量；新 SKU 會自動加入並抓取圖片連結。\n"
+            "④ 採購單——以集運單號彙總採購的 SKU 與數量，可標記到貨寫入庫存。\n"
+            "⑤ 盤點——每週匯入或手動輸入盤點時間、SKU、實盤數量；盤點數為準，差異保存在「盤點與差異」。\n"
+            "⑥ 每日出貨表——用「訂單號＋SKU」與訂單已鎖比對，相符才實扣現有庫存；\n"
+            "　　同一訂單＋SKU 只扣一次，訂單號或 SKU 不符一律列為錯誤且不扣。\n\n"
+            "現有庫存 = 初始 + 採購到貨 + 盤點差異 ± 手動調整 − 已出貨\n"
+            "訂單已鎖 = 已安排訂單數量 − 已出貨數量\n"
+            "整倉可用 = 現有庫存 − 訂單已鎖\n"
+            "建議採購 = max(0, 預購需求 − 整倉可用 − 在途採購)")
+
+    def act_about(self):
+        st = self.store.stats()
+        messagebox.showinfo(
+            "關於",
+            "Tangle 庫存／採購管理系統 v1.1.1\n\n"
+            f"資料庫：{self.db_path}\n"
+            f"SKU {st['sku_count']} 筆｜訂單明細 {st['orders_allocated'] + st['orders_preorder']} 筆\n\n"
+            "本程式只依你匯入的 Excel 計算，不會自行產生數字。")

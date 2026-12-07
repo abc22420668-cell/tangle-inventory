@@ -1,0 +1,359 @@
+"""核心邏輯測試（全部使用合成小檔，不依賴 Downloads 內的私人資料）。"""
+from __future__ import annotations
+
+import os
+
+import openpyxl
+import pytest
+
+from tangle_app import excelio, normalize as nz
+from tangle_app.store import Store
+
+
+@pytest.fixture()
+def store(tmp_path):
+    return Store(str(tmp_path / "t.db"))
+
+
+def make_xlsx(path, rows, sheet_name=None):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    if sheet_name:
+        ws.title = sheet_name
+    for r in rows:
+        ws.append(r)
+    wb.save(str(path))
+    return str(path)
+
+
+# ---------------------------------------------------------------- normalize
+def test_norm_unifies_trad_simplified_and_decorations():
+    assert nz.norm("tangle-金屬款-銀色") == nz.norm("金屬-銀")
+    assert nz.norm("tangle-雲彩款-正版Tangle粉雪(拆封不退)") == nz.norm("雲彩-粉雪")
+    assert nz.norm("tangle扭扭樂-光感泡泡糖-青蘋泡") == nz.norm("泡泡糖-青苹泡")
+
+
+def test_norm_keeps_different_products_apart():
+    assert nz.norm("金屬-銀") != nz.norm("金屬-玫金")
+    assert nz.norm("城市漫步-上海") != nz.norm("城市漫步-京都")
+
+
+def test_score_prefers_same_colour():
+    cands = ["金屬-銀", "金屬-玫金", "金屬-酷黑"]
+    best = max(cands, key=lambda c: nz.score("tangle-金屬款-玫金色", c))
+    assert best == "金屬-玫金"
+
+
+def test_series_of():
+    assert nz.series_of("溫變-晚霞") == "溫變"
+    assert nz.series_of("tangle扭扭樂-城市漫步 - 巴黎") == "城市漫步"
+
+
+# ---------------------------------------------------------------- Excel 解析
+def test_read_sheet_detects_order_columns(tmp_path):
+    p = make_xlsx(tmp_path / "o.xlsx", [
+        ["订单号", "商品SKU", "数量", "图片链接"],
+        ["A1", "tangle-金屬款-銀色", "2", "http://x/1.jpg"],
+    ])
+    sheet = excelio.read_sheet(p)
+    assert sheet["kind"] == "orders"
+    assert sheet["columns"]["order_no"] == 0
+    assert sheet["rows"][0]["qty"] == "2"
+
+
+def test_read_sheet_finds_header_below_titles(tmp_path):
+    p = make_xlsx(tmp_path / "i.xlsx", [
+        ["", "", "", "Tangle現貨數量"],
+        ["", "", "", ""],
+        ["", "", "", "品名SKU", "初始現貨數量"],
+        ["", "", "", "舒心-粉", "8"],
+    ])
+    sheet = excelio.read_sheet(p)
+    assert sheet["kind"] == "inventory"
+    assert len(sheet["rows"]) == 1
+    assert sheet["rows"][0]["qty"] == "8"
+
+
+# ---------------------------------------------------------------- 庫存流程
+def test_inventory_allocated_preorder_flow(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"],
+        ["舒心-粉", 10],
+        ["金屬-銀", 3],
+    ])
+    store.import_inventory(inv)
+    alloc = make_xlsx(tmp_path / "alloc.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["O1", "tangle-金屬款-銀色", 2],
+    ])
+    store.import_orders(alloc, "ALLOCATED")
+    pre = make_xlsx(tmp_path / "pre.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["P1", "tangle-金属款-银色", 5],
+        ["P2", "tangle-8807 舒心-粉色", 4],
+    ])
+    store.import_orders(pre, "PREORDER")
+
+    ov = {r["name"]: r for r in store.overview()}
+    assert ov["金屬-銀"]["init_qty"] == 3
+    assert ov["金屬-銀"]["alloc_qty"] == -2
+    assert ov["金屬-銀"]["stock"] == 3          # 現有庫存（貨還在倉）
+    assert ov["金屬-銀"]["locked"] == 2         # 訂單已鎖
+    assert ov["金屬-銀"]["available"] == 1      # 整倉可用
+    assert ov["金屬-銀"]["preorder_demand"] == 5
+    assert ov["金屬-銀"]["need_order"] == 4
+    assert ov["舒心-粉"]["preorder_demand"] == 4
+    assert ov["舒心-粉"]["need_order"] == 0
+
+
+def test_reimport_orders_is_idempotent(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [["品名SKU", "初始現貨數量"], ["舒心-粉", 10]])
+    store.import_inventory(inv)
+    alloc = make_xlsx(tmp_path / "alloc.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-8807 舒心-粉色", 2]])
+    store.import_orders(alloc, "ALLOCATED")
+    first = store.stats()
+    rep = store.import_orders(alloc, "ALLOCATED")
+    assert rep["new"] == 0 and rep["dup"] == 1
+    assert store.stats() == first
+    row = [r for r in store.overview() if r["name"] == "舒心-粉"][0]
+    assert row["stock"] == 10 and row["locked"] == 2 and row["available"] == 8
+
+
+def test_new_sku_created_with_image(store, tmp_path):
+    pre = make_xlsx(tmp_path / "pre.xlsx", [
+        ["订单号", "图片链接", "商品SKU", "数量"],
+        ["P9", "http://img/9.jpg", "tangle扭扭樂-全新系列-螢光橘", 3],
+    ])
+    rep = store.import_orders(pre, "PREORDER")
+    assert rep["new"] == 1
+    row = [r for r in store.overview() if "螢光橘" in r["name"]][0]
+    assert row["image_url"] == "http://img/9.jpg"
+    assert row["is_tangle"] is True
+    assert row["preorder_demand"] == 3
+
+
+def test_non_tangle_sku_ignored_on_import(store, tmp_path):
+    """非 Tangle／扭扭樂 商品預設在忽略清單，匯入時直接跳過、不建立 SKU。"""
+    pre = make_xlsx(tmp_path / "pre.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["P1", "迷你迴力車（顏色隨機）", 5],
+        ["P1", "tangle-8807 舒心-粉色", 2],
+    ])
+    rep = store.import_orders(pre, "PREORDER")
+    assert rep["new"] == 1 and rep["ignored"] == 1
+    assert not [r for r in store.overview() if "迴力車" in r["name"]]
+    assert all("迴力車" not in r["name"] for r in store.purchase_need())
+
+
+def test_purchase_order_and_receive(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [["品名SKU", "初始現貨數量"], ["舒心-粉", 1]])
+    store.import_inventory(inv)
+    sku = [r for r in store.overview() if r["name"] == "舒心-粉"][0]
+    store.add_purchase("JY001", [(sku["id"], 6)])
+    store.add_purchase("JY001", [(sku["id"], 4)])  # 同集運單號同 SKU 應合併
+    rows = store.purchase_rows("JY001")
+    assert len(rows) == 1 and rows[0]["qty"] == 10
+    assert store.overview()[0]["in_transit"] == 10
+    got = store.receive_purchase("JY001")
+    assert got["qty"] == 10
+    after = [r for r in store.overview() if r["name"] == "舒心-粉"][0]
+    assert after["stock"] == 11 and after["in_transit"] == 0
+    # 再次到貨不應重複入庫
+    assert store.receive_purchase("JY001")["qty"] == 0
+    assert [r for r in store.overview() if r["name"] == "舒心-粉"][0]["stock"] == 11
+
+
+def test_stocktake_overrides_book_and_records_diff(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [["品名SKU", "初始現貨數量"], ["舒心-粉", 10]])
+    store.import_inventory(inv)
+    sku = [r for r in store.overview() if r["name"] == "舒心-粉"][0]
+    rep = store.apply_stocktake("2026-12-01 23:00:00", [(sku["id"], 7)], "第一週")
+    assert rep["changed"] == 1
+    assert store.balance_of(sku["id"]) == 7
+    hist = store.stocktake_history()[0]
+    assert hist["book"] == 10 and hist["counted"] == 7 and hist["diff"] == -3
+    # 盤點後再鎖定訂單：現有庫存仍以盤點數為準，鎖定只影響整倉可用
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O2", "tangle-8807 舒心-粉色", 2]]), "ALLOCATED")
+    row = [r for r in store.overview() if r["name"] == "舒心-粉"][0]
+    assert row["stock"] == 7 and row["locked"] == 2 and row["available"] == 5
+
+
+def test_import_stocktake_excel_with_timestamp(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["舒心-粉", 10], ["金屬-銀", 4]])
+    store.import_inventory(inv)
+    st = make_xlsx(tmp_path / "st.xlsx", [
+        ["盤點時間", "SKU", "盤點數量"],
+        ["2026/12/06 23:00", "tangle-8807 舒心-粉色", 9],
+        ["2026/12/06 23:00", "tangle-金屬款-銀色", 6],
+    ])
+    rep = store.import_stocktake(st, label="每週盤點")
+    assert rep["lines"] == 2 and rep["changed"] == 2
+    ov = {r["name"]: r for r in store.overview()}
+    assert ov["舒心-粉"]["stock"] == 9 and ov["金屬-銀"]["stock"] == 6
+    assert ov["舒心-粉"]["stocktake_adj"] == -1
+    assert ov["金屬-銀"]["stocktake_adj"] == 2
+    hist = store.stocktake_history()
+    assert all(h["label"] == "每週盤點" for h in hist)
+
+
+def test_export_workbook_has_six_sheets(store, tmp_path):
+    inv = make_xlsx(tmp_path / "inv.xlsx", [["品名SKU", "初始現貨數量"], ["舒心-粉", 3]])
+    store.import_inventory(inv)
+    out = str(tmp_path / "report.xlsx")
+    excelio.export_workbook(out, store)
+    wb = openpyxl.load_workbook(out)
+    assert wb.sheetnames == ["SKU庫存總覽", "採購需求", "每日出貨", "採購單", "盤點差異",
+                             "訂單明細", "匯入批次"]
+
+
+def test_merge_sku_moves_records(store, tmp_path):
+    a = store.create_sku("測試-A色")
+    b = store.create_sku("測試-B色")
+    store.set_alias("外部字串-A", a)
+    store.manual_adjust(a, 5, "測試")
+    store.merge_sku(a, b)
+    assert store.balance_of(b) == 5
+    assert store.conn.execute("SELECT COUNT(*) c FROM sku WHERE id=?", (a,)).fetchone()["c"] == 0
+
+
+# ---------------------------------------------------------------- 品牌
+def test_brand_controls_purchase_need(store, tmp_path):
+    a = store.create_sku("他牌-紅", brand="OtherBrand")
+    b = store.create_sku("無牌-藍", brand="")
+    store.import_orders(make_xlsx(tmp_path / "p.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["P1", "他牌-紅", 3],
+        ["P1", "無牌-藍", 4],
+    ]), "PREORDER")
+    need = {r["name"]: r for r in store.purchase_need()}
+    assert need["他牌-紅"]["demand"] == 3 and need["他牌-紅"]["brand"] == "OtherBrand"
+    assert "無牌-藍" not in need
+
+
+# ---------------------------------------------------------------- 每日出貨表
+def _alloc_setup(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10], ["舒心-粉", 5]]))
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["O1", "tangle-金屬款-銀色", 3],
+        ["O2", "tangle-金屬款-銀色", 2],
+        ["O3", "tangle-8807 舒心-粉色", 1],
+    ]), "ALLOCATED")
+
+
+def test_shipment_matches_and_deducts(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"],
+        ["O1", "tangle-金屬款-銀色", 3],
+        ["O2", "tangle-金屬款-銀色", 2],
+    ]))
+    assert rep["ok"] == 2 and rep["qty"] == 5 and not rep["errors"]
+    ov = {r["name"]: r for r in store.overview()}
+    assert ov["金屬-銀"]["stock"] == 5       # 10 − 5 已出貨
+    assert ov["金屬-銀"]["locked"] == 0      # 出貨後解除鎖定
+    assert ov["金屬-銀"]["available"] == 5   # 可用不受二次扣減
+    assert ov["舒心-粉"]["stock"] == 5 and ov["舒心-粉"]["locked"] == 1
+
+
+def test_shipment_duplicate_not_deducted_twice(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    f = make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-金屬款-銀色", 3]])
+    first = store.import_shipments(f)
+    second = store.import_shipments(f)
+    assert first["ok"] == 1 and second["ok"] == 0 and second["dup"] == 1
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 7          # 只扣一次
+    assert row["shipped"] == 3
+
+
+def test_shipment_unknown_order_rejected(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["NOT-EXIST", "tangle-金屬款-銀色", 2]]))
+    assert rep["ok"] == 0 and len(rep["errors"]) == 1
+    assert "不在已安排訂單" in rep["errors"][0]["reason"]
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 10 and row["shipped"] == 0
+
+
+def test_shipment_sku_mismatch_rejected(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-8807 舒心-粉色", 1]]))
+    assert rep["ok"] == 0 and "SKU 與鎖定內容不符" in rep["errors"][0]["reason"]
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 10
+
+
+def test_shipment_over_quantity_deducts_with_flag(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-金屬款-銀色", 5]]))
+    assert rep["ok"] == 1 and len(rep["overs"]) == 1
+    assert rep["overs"][0]["over"] == 2
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 5          # 10 − 5，超出仍照扣
+    assert row["locked"] == 2         # 另一張 O2 仍鎖定 2 件
+    ships = store.shipment_rows()
+    assert ships[0]["status"] == "OVER" and ships[0]["over_qty"] == 2
+
+
+def test_shipment_unknown_sku_not_created(store, tmp_path):
+    _alloc_setup(store, tmp_path)
+    before = len(store.overview())
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "Tangle扭扭樂-從未見過的顏色", 1]]))
+    assert rep["ok"] == 0
+    assert len(store.overview()) == before   # 不會捏造新 SKU
+
+
+# ---------------------------------------------------------------- 移除 SKU / 忽略清單
+def test_purge_non_tangle_removes_records_and_ignores(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 5]]))
+    extra = store.create_sku("刮畫-測試款", brand="")
+    store.import_orders(make_xlsx(tmp_path / "p.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["P1", "刮畫-測試款", 2]]), "PREORDER")
+
+    assert store.non_tangle_skus() and len(store.non_tangle_skus()) == 1
+    rep = store.purge_non_tangle()
+    assert rep["count"] == 1 and rep["orders"] == 1
+
+    ov = store.overview()
+    assert all(r["name"] != "刮畫-測試款" for r in ov)
+    assert all(r["brand"] for r in ov)                    # 已無無品牌 SKU
+    assert store.conn.execute("SELECT COUNT(*) c FROM sku WHERE id=?", (extra,)).fetchone()["c"] == 0
+    assert store.is_ignored("刮畫-測試款")
+
+    # 再匯入同一檔：直接跳過，不會復活
+    rep2 = store.import_orders(make_xlsx(tmp_path / "p2.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["P2", "刮畫-測試款", 3]]), "PREORDER")
+    assert rep2["new"] == 0 and rep2["ignored"] == 1
+    assert all(r["name"] != "刮畫-測試款" for r in store.overview())
+
+
+def test_purge_keeps_other_skus_balance(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 5], ["舒心-粉", 4]]))
+    tangle = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    junk = store.create_sku("塗鴉本-測試", brand="")
+    store.manual_adjust(junk, 3, "測試")
+    store.purge_sku(junk)
+    assert store.balance_of(tangle["id"]) == 5
+    assert store.stats()["stock_total"] == 9
+
+
+def test_restore_ignore_allows_import_again(store, tmp_path):
+    store.add_ignore("刮畫-大號（刮畫+竹筆）")
+    f = make_xlsx(tmp_path / "p.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["P1", "刮畫-大號（刮畫+竹筆）", 1]])
+    assert store.import_orders(f, "PREORDER")["ignored"] == 1
+    store.remove_ignore("刮畫-大號（刮畫+竹筆）")
+    rep = store.import_orders(f, "PREORDER")
+    assert rep["new"] == 1 and rep["ignored"] == 0

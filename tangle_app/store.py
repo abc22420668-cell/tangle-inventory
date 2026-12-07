@@ -1,0 +1,883 @@
+"""商業邏輯層：匯入、對照、庫存計算、採購、盤點。
+
+庫存計算規則（固定不變）：
+    現有庫存 = Σ INIT + Σ ALLOC(負) + Σ PURCHASE_IN + Σ ADJUST + Σ STOCKTAKE.delta
+其中 STOCKTAKE（盤點）以「盤點實數」為準，delta 記錄「盤點數 − 當時帳面數」供查詢。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from collections import defaultdict
+
+from . import normalize as nz
+from .db import connect, now_str, parse_dt
+from .excelio import parse_int, read_sheet, sha256_file
+from .seed import SEED_ALIASES, SEED_NEW_TANGLE, SEED_NON_TANGLE
+
+KIND_TEXT = {
+    "inventory": "初始庫存",
+    "allocated": "已安排訂單",
+    "preorder": "預購訂單",
+    "purchase": "採購單",
+    "stocktake": "盤點",
+    "shipment": "每日出貨",
+}
+ORDER_KIND_TEXT = {"ALLOCATED": "已安排", "PREORDER": "預購"}
+STATUS_TEXT = {"ORDERED": "已下單未到貨", "RECEIVED": "已到貨"}
+
+AUTO_MATCH_SCORE = 0.995   # 幾乎完全相同才自動認定，其餘留待人工確認
+SUGGEST_SCORE = 0.85       # 待確認建議門檻
+
+
+class Store:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self.conn = connect(db_path)
+        self._migrate()
+        self._seed_aliases()
+
+    # ------------------------------------------------------------ 內部工具
+    def close(self):
+        self.conn.close()
+
+    def reopen(self):
+        """雲端同步換檔後重新連線（不重新播種、不動既有資料）。"""
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.conn = connect(self.db_path)
+
+    def _migrate(self):
+        """舊版資料庫升級：新增品牌欄位、出貨表。不會刪除任何既有資料。"""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sku)").fetchall()}
+        if "brand" not in cols:
+            self.conn.execute("ALTER TABLE sku ADD COLUMN brand TEXT NOT NULL DEFAULT 'Tangle'")
+            # 舊資料：非 Tangle 商品品牌留空，其餘給 Tangle
+            self.conn.execute("UPDATE sku SET brand='' WHERE is_tangle=0")
+            self.conn.execute("UPDATE sku SET brand='Tangle' WHERE is_tangle=1 AND (brand IS NULL OR brand='')")
+            self.conn.commit()
+
+    def _next_code(self) -> str:
+        row = self.conn.execute("SELECT id FROM sku ORDER BY id DESC LIMIT 1").fetchone()
+        return f"T{(row['id'] + 1) if row else 1:04d}"
+
+    def create_sku(self, name: str, is_tangle: bool | None = None,
+                   image_url: str | None = None, note: str | None = None,
+                   brand: str | None = None) -> int:
+        name = str(name).strip()
+        norm_name = nz.norm(name)
+        row = self.conn.execute("SELECT id FROM sku WHERE norm_name = ?", (norm_name,)).fetchone()
+        if row:
+            return row["id"]
+        if brand is None:
+            if is_tangle is None:
+                is_tangle = nz.guess_is_tangle(name)
+            brand = "Tangle" if is_tangle else ""
+        is_tangle = bool(str(brand).strip())
+        ts = now_str()
+        cur = self.conn.execute(
+            "INSERT INTO sku(code,name,norm_name,series,brand,is_tangle,image_url,note,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (self._next_code(), name, norm_name, nz.series_of(name), brand, 1 if is_tangle else 0,
+             image_url, note, ts, ts),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def _add_alias(self, raw: str, sku_id: int, source: str, confidence: float | None = None):
+        try:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO alias(raw_name,norm_raw,sku_id,source,confidence,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (raw, nz.norm(raw), sku_id, source, confidence, now_str()),
+            )
+        except Exception:
+            pass
+
+    def _seed_aliases(self):
+        if self.conn.execute("SELECT 1 FROM app_meta WHERE key='seed_v1'").fetchone():
+            return
+        for raw, master in SEED_ALIASES.items():
+            sku_id = self.create_sku(master, brand="Tangle")
+            self._add_alias(raw, sku_id, "seed", 1.0)
+        for raw, display in SEED_NEW_TANGLE.items():
+            sku_id = self.create_sku(display, brand="Tangle", note="訂單出現、庫存表未列的新 SKU")
+            self._add_alias(raw, sku_id, "seed", 1.0)
+        # 非 Tangle／扭扭樂 商品不再建立 SKU，直接列入忽略清單（匯入時跳過）
+        for raw in SEED_NON_TANGLE:
+            self.add_ignore(raw, "非 Tangle／扭扭樂商品（預設忽略）")
+        self.conn.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES('seed_v1',?)",
+                          (now_str(),))
+        self.conn.commit()
+
+    # ------------------------------------------------------------ 忽略清單
+    def add_ignore(self, raw: str, reason: str = ""):
+        raw = str(raw).strip()
+        if not raw:
+            return
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ignore_sku(raw_name,norm,reason,created_at) VALUES(?,?,?,?)",
+            (raw, nz.norm(raw), reason, now_str()))
+        self.conn.commit()
+
+    def remove_ignore(self, raw: str):
+        self.conn.execute("DELETE FROM ignore_sku WHERE raw_name=?", (str(raw).strip(),))
+        self.conn.commit()
+
+    def is_ignored(self, raw: str) -> bool:
+        return bool(self.conn.execute(
+            "SELECT 1 FROM ignore_sku WHERE raw_name=? OR norm=?",
+            (str(raw).strip(), nz.norm(raw))).fetchone())
+
+    def ignore_list(self):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM ignore_sku ORDER BY raw_name").fetchall()]
+
+    # ------------------------------------------------------------ 移除 SKU
+    def non_tangle_skus(self):
+        rows = self.conn.execute(
+            "SELECT id,code,name FROM sku WHERE brand IS NULL OR TRIM(brand)='' ORDER BY code").fetchall()
+        return [dict(r) for r in rows]
+
+    def purge_sku(self, sku_id: int, add_ignore: bool = True) -> dict:
+        """徹底移除一個 SKU 及其訂單／流水／採購／出貨紀錄，並把它的外部字串列入忽略清單。"""
+        s = self.conn.execute("SELECT * FROM sku WHERE id=?", (sku_id,)).fetchone()
+        if s is None:
+            return {}
+        raws = [r["raw_name"] for r in self.conn.execute(
+            "SELECT raw_name FROM alias WHERE sku_id=?", (sku_id,)).fetchall()]
+        counts = {
+            "orders": self.conn.execute(
+                "SELECT COUNT(*) c FROM orders WHERE sku_id=?", (sku_id,)).fetchone()["c"],
+            "ledger": self.conn.execute(
+                "SELECT COUNT(*) c FROM ledger WHERE sku_id=?", (sku_id,)).fetchone()["c"],
+            "purchase": self.conn.execute(
+                "SELECT COUNT(*) c FROM purchase WHERE sku_id=?", (sku_id,)).fetchone()["c"],
+            "shipment": self.conn.execute(
+                "SELECT COUNT(*) c FROM shipment WHERE sku_id=?", (sku_id,)).fetchone()["c"],
+        }
+        if add_ignore:
+            for raw in set(raws + [s["name"]]):
+                self.add_ignore(raw, f"已移除的 SKU（原 {s['code']}）")
+        c = self.conn
+        c.execute("DELETE FROM shipment WHERE sku_id=?", (sku_id,))
+        c.execute("DELETE FROM purchase WHERE sku_id=?", (sku_id,))
+        c.execute("DELETE FROM ledger WHERE sku_id=?", (sku_id,))
+        c.execute("DELETE FROM orders WHERE sku_id=?", (sku_id,))
+        c.execute("DELETE FROM alias WHERE sku_id=?", (sku_id,))
+        c.execute("DELETE FROM sku WHERE id=?", (sku_id,))
+        c.commit()
+        return {"sku_id": sku_id, "name": s["name"], "code": s["code"], **counts}
+
+    def purge_non_tangle(self) -> dict:
+        removed = []
+        for row in self.non_tangle_skus():
+            removed.append(self.purge_sku(row["id"]))
+        return {
+            "count": len(removed),
+            "names": [r["name"] for r in removed],
+            "orders": sum(r["orders"] for r in removed),
+            "ledger": sum(r["ledger"] for r in removed),
+        }
+
+    # ------------------------------------------------------------ 對照
+    def resolve_sku(self, raw: str, image_url: str | None = None, auto_create: bool = True,
+                    is_tangle_default: bool | None = None):
+        """回傳 (sku_id, 狀態)。狀態：alias / exact / auto_new"""
+        raw = str(raw).strip()
+        row = self.conn.execute("SELECT sku_id FROM alias WHERE raw_name=?", (raw,)).fetchone()
+        if row:
+            if image_url:
+                self._ensure_image(row["sku_id"], image_url)
+            return row["sku_id"], "alias"
+        n = nz.norm(raw)
+        row = self.conn.execute("SELECT sku_id FROM alias WHERE norm_raw=?", (n,)).fetchone()
+        if row:
+            self._add_alias(raw, row["sku_id"], "auto", 1.0)
+            if image_url:
+                self._ensure_image(row["sku_id"], image_url)
+            return row["sku_id"], "alias"
+        row = self.conn.execute("SELECT id FROM sku WHERE norm_name=?", (n,)).fetchone()
+        if row:
+            self._add_alias(raw, row["id"], "auto", 1.0)
+            if image_url:
+                self._ensure_image(row["id"], image_url)
+            return row["id"], "exact"
+        if not auto_create:
+            return None, "unmatched"
+        best = self.suggest(raw, limit=1)
+        if best and best[0][0] >= AUTO_MATCH_SCORE:
+            self._add_alias(raw, best[0][2], "auto", best[0][0])
+            if image_url:
+                self._ensure_image(best[0][2], image_url)
+            return best[0][2], "exact"
+        if is_tangle_default is None:
+            is_tangle_default = nz.guess_is_tangle(raw)
+        sku_id = self.create_sku(raw, is_tangle=is_tangle_default, image_url=image_url)
+        self._add_alias(raw, sku_id, "auto", best[0][0] if best else None)
+        return sku_id, "auto_new"
+
+    def _ensure_image(self, sku_id: int, image_url: str):
+        self.conn.execute(
+            "UPDATE sku SET image_url=?, updated_at=? WHERE id=? AND (image_url IS NULL OR image_url='')",
+            (image_url, now_str(), sku_id),
+        )
+        self.conn.commit()
+
+    def suggest(self, raw: str, limit: int = 3):
+        """回傳 [(分數, 名稱, sku_id), ...]，僅為建議。"""
+        out = []
+        for row in self.conn.execute("SELECT id,name FROM sku").fetchall():
+            sc = nz.score(raw, row["name"])
+            out.append((sc, row["name"], row["id"]))
+        out.sort(key=lambda x: -x[0])
+        return out[:limit]
+
+    def pending_aliases(self):
+        """匯入時自動建立、但疑似其實是既有 SKU 的對照，供人工確認／合併。"""
+        rows = self.conn.execute(
+            "SELECT a.id,a.raw_name,a.sku_id,a.confidence,s.name FROM alias a"
+            " JOIN sku s ON s.id=a.sku_id WHERE a.source='auto' ORDER BY a.id"
+        ).fetchall()
+        out = []
+        for r in rows:
+            cands = [c for c in self.suggest(r["raw_name"], limit=6) if c[2] != r["sku_id"]]
+            if cands and cands[0][0] >= SUGGEST_SCORE:
+                out.append({
+                    "alias_id": r["id"], "raw_name": r["raw_name"], "sku_id": r["sku_id"],
+                    "sku_name": r["name"], "cand_score": cands[0][0],
+                    "cand_name": cands[0][1], "cand_id": cands[0][2],
+                })
+        return out
+
+    def merge_sku(self, src_id: int, dst_id: int):
+        """把 src 的別名／訂單／流水／採購全部改掛到 dst，然後刪除 src。"""
+        if src_id == dst_id:
+            return
+        c = self.conn
+        c.execute("UPDATE alias SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
+        c.execute("UPDATE orders SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
+        c.execute("UPDATE ledger SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
+        c.execute("UPDATE purchase SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
+        c.execute("DELETE FROM sku WHERE id=?", (src_id,))
+        c.commit()
+
+    def set_alias(self, raw: str, sku_id: int, source: str = "manual"):
+        raw = str(raw).strip()
+        exists = self.conn.execute("SELECT id FROM alias WHERE raw_name=?", (raw,)).fetchone()
+        if exists:
+            self.conn.execute("UPDATE alias SET sku_id=?,source=? WHERE id=?",
+                              (sku_id, source, exists["id"]))
+        else:
+            self._add_alias(raw, sku_id, source, 1.0)
+        self.conn.commit()
+
+    def update_sku(self, sku_id: int, **fields):
+        allowed = {"name", "is_tangle", "image_url", "note", "series", "brand"}
+        sets, vals = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "name":
+                sets.append("norm_name=?")
+                vals.append(nz.norm(v))
+                sets.append("series=?")
+                vals.append(nz.series_of(v))
+            if k == "brand":
+                brand = str(v or "").strip()
+                sets.append("brand=?")
+                vals.append(brand)
+                sets.append("is_tangle=?")
+                vals.append(1 if brand else 0)
+                continue
+            sets.append(f"{k}=?")
+            vals.append(1 if (k == "is_tangle" and v) else (0 if k == "is_tangle" else v))
+        if not sets:
+            return
+        sets.append("updated_at=?")
+        vals.append(now_str())
+        vals.append(sku_id)
+        self.conn.execute(f"UPDATE sku SET {','.join(sets)} WHERE id=?", vals)
+        self.conn.commit()
+
+    # ------------------------------------------------------------ 批次
+    def _new_batch(self, kind: str, path: str, rows_total: int, note: str = "", fhash=None):
+        cur = self.conn.execute(
+            "INSERT INTO batch(kind,filename,file_hash,imported_at,rows_total,note)"
+            " VALUES(?,?,?,?,?,?)",
+            (kind, os.path.basename(path), fhash or sha256_file(path), now_str(), rows_total, note),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def _finish_batch(self, batch_id: int, new: int, dup: int, skipped: int):
+        self.conn.execute("UPDATE batch SET rows_new=?,rows_dup=?,rows_skipped=? WHERE id=?",
+                          (new, dup, skipped, batch_id))
+        self.conn.commit()
+
+    def batches(self):
+        rows = self.conn.execute("SELECT * FROM batch ORDER BY id DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["kind_text"] = KIND_TEXT.get(r["kind"], r["kind"])
+            out.append(d)
+        return out
+
+    def delete_batch(self, batch_id: int):
+        c = self.conn
+        c.execute("DELETE FROM orders WHERE batch_id=?", (batch_id,))
+        c.execute("DELETE FROM ledger WHERE batch_id=?", (batch_id,))
+        c.execute("DELETE FROM purchase WHERE batch_id=?", (batch_id,))
+        c.execute("DELETE FROM shipment WHERE batch_id=?", (batch_id,))
+        c.execute("DELETE FROM batch WHERE id=?", (batch_id,))
+        c.commit()
+
+    # ------------------------------------------------------------ 匯入：初始庫存
+    def import_inventory(self, path: str, reset: bool = False) -> dict:
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        name_field = "sku" if "sku" in cols else ("name" if "name" in cols else None)
+        if not name_field:
+            raise ValueError("初始庫存檔需有「品名SKU」或「SKU」欄位。")
+        qty_field = "counted" if "counted" in cols else "qty"
+        if qty_field not in cols:
+            raise ValueError("初始庫存檔需有數量欄位（初始現貨數量／數量）。")
+
+        batch_id = self._new_batch("inventory", path, len(sheet["rows"]),
+                                   note="重設" if reset else "累加", fhash=sheet["file_hash"])
+        if reset:
+            self.conn.execute("DELETE FROM ledger WHERE kind='INIT'")
+            self.conn.commit()
+
+        merged: dict[int, int] = defaultdict(int)
+        names: dict[int, str] = {}
+        new_skus = []
+        bad = 0
+        ignored = 0
+        for rec in sheet["rows"]:
+            raw = rec.get(name_field)
+            name = str(raw).strip() if raw is not None else ""
+            qty = parse_int(rec.get(qty_field))
+            if not name or qty is None:
+                bad += 1
+                continue
+            if self.is_ignored(name):
+                ignored += 1
+                continue
+            # 初始庫存表本身就只列 Tangle 現貨，故一律標為 Tangle（個別商品可事後在 UI 取消勾選）
+            sku_id, status = self.resolve_sku(name, rec.get("image") if "image" in rec else None,
+                                              is_tangle_default=True)
+            if status == "auto_new":
+                new_skus.append(name)
+            merged[sku_id] += qty
+            names[sku_id] = name
+        ts = now_str()
+        for sku_id, qty in merged.items():
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'INIT',?,0,?,?,?,?)",
+                (ts, sku_id, qty, "初始庫存", batch_id, names.get(sku_id), ts),
+            )
+        self.conn.commit()
+        self._finish_batch(batch_id, len(merged), 0, bad + ignored)
+        return {"batch_id": batch_id, "skus": len(merged), "qty_total": sum(merged.values()),
+                "skipped": bad, "ignored": ignored, "new_skus": new_skus, "sheet": sheet}
+
+    # ------------------------------------------------------------ 匯入：訂單
+    def import_orders(self, path: str, kind: str) -> dict:
+        """kind: ALLOCATED（已安排，扣庫存）或 PREORDER（預購，算需求）。"""
+        kind = kind.upper()
+        assert kind in ("ALLOCATED", "PREORDER")
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        sku_field = "sku" if "sku" in cols else "name"
+        if "order_no" not in cols or sku_field not in cols:
+            raise ValueError("訂單檔需有「訂單號」與「商品SKU」欄位。")
+
+        batch_kind = "allocated" if kind == "ALLOCATED" else "preorder"
+        batch_id = self._new_batch(batch_kind, path, len(sheet["rows"]),
+                                   note=ORDER_KIND_TEXT[kind])
+        new = dup = bad = 0
+        ignored = 0
+        new_skus, auto_matched, dup_samples = [], [], []
+        for rec in sheet["rows"]:
+            order_no = str(rec.get("order_no") or "").strip()
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            qty = parse_int(rec.get("qty"), default=1)
+            if not order_no or not raw_sku or not qty:
+                bad += 1
+                continue
+            if self.is_ignored(raw_sku):
+                ignored += 1
+                continue
+            exists = self.conn.execute(
+                "SELECT id,kind FROM orders WHERE order_no=? AND raw_sku=?", (order_no, raw_sku)
+            ).fetchone()
+            if exists:
+                dup += 1
+                if len(dup_samples) < 20:
+                    dup_samples.append(f"{order_no} / {raw_sku}")
+                continue
+            image = rec.get("image") if "image" in rec else None
+            sku_id, status = self.resolve_sku(raw_sku, image)
+            if status == "auto_new":
+                new_skus.append(raw_sku)
+            elif status == "exact":
+                auto_matched.append(raw_sku)
+            self.conn.execute(
+                "INSERT INTO orders(order_no,kind,raw_sku,sku_id,qty,image_url,batch_id,imported_at)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (order_no, kind, raw_sku, sku_id, qty, image, batch_id, now_str()),
+            )
+            if kind == "ALLOCATED":
+                self.conn.execute(
+                    "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                    " VALUES(?,?,'ALLOC',?,0,?,?,?,?)",
+                    (now_str(), sku_id, -qty, order_no, batch_id, raw_sku, now_str()),
+                )
+            new += 1
+        self.conn.commit()
+        self._finish_batch(batch_id, new, dup, bad + ignored)
+        return {"batch_id": batch_id, "kind": kind, "new": new, "dup": dup, "skipped": bad,
+                "ignored": ignored,
+                "new_skus": new_skus, "auto_matched": auto_matched, "dup_samples": dup_samples,
+                "sheet": sheet}
+
+    # ------------------------------------------------------------ 每日出貨表
+    def import_shipments(self, path: str) -> dict:
+        """每日出貨表（訂單號, SKU, 數量）→ 與「訂單已鎖」比對後才實扣現有庫存。
+
+        安全規則（不重複扣、不編造）：
+        1. 訂單號必須存在於已安排訂單（＝訂單已鎖）；否則列為錯誤，**不扣**。
+        2. SKU 必須與該訂單鎖定的 SKU 相符；否則列為錯誤，**不扣**。
+        3. 同一「訂單號＋SKU」只扣一次；重複匯入列為重複，**不扣**。
+        4. 數量超過該訂單鎖定量：**照扣**，但標記「超出鎖定量」（你選的寬鬆規則）。
+        """
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        sku_field = "sku" if "sku" in cols else "name"
+        if "order_no" not in cols or sku_field not in cols:
+            raise ValueError("出貨表需有「訂單號」與「SKU」欄位。")
+        batch_id = self._new_batch("shipment", path, len(sheet["rows"]), note="每日出貨")
+        ok = dup = 0
+        qty_ok = 0
+        errors: list[dict] = []
+        duplicates: list[dict] = []
+        overs: list[dict] = []
+
+        for rec in sheet["rows"]:
+            order_no = str(rec.get("order_no") or "").strip()
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            qty = parse_int(rec.get("qty"))
+            item = {"order_no": order_no, "raw_sku": raw_sku, "qty": qty}
+            if not order_no or not raw_sku or not qty or qty <= 0:
+                errors.append({**item, "reason": "欄位空白或數量不是正整數"})
+                continue
+            if self.is_ignored(raw_sku):
+                errors.append({**item, "reason": "非 Tangle／扭扭樂商品，已在忽略清單中"})
+                continue
+
+            sku_id, _status = self.resolve_sku(raw_sku, auto_create=False)
+            lines = self.conn.execute(
+                "SELECT * FROM orders WHERE order_no=? AND kind='ALLOCATED'", (order_no,)).fetchall()
+            if not lines:
+                errors.append({**item, "reason": "訂單號不在已安排訂單（訂單已鎖）中"})
+                continue
+            if sku_id is None:
+                errors.append({**item, "reason": "SKU 無法對應到系統 SKU"})
+                continue
+            line = next((r for r in lines if r["sku_id"] == sku_id), None)
+            if line is None:
+                locked_names = "、".join(str(r["raw_sku"]) for r in lines)
+                errors.append({**item, "reason": f"SKU 與鎖定內容不符（該訂單鎖定：{locked_names}）"})
+                continue
+
+            already = self.conn.execute(
+                "SELECT COALESCE(SUM(qty),0) q FROM shipment WHERE order_no=? AND sku_id=?",
+                (order_no, sku_id)).fetchone()["q"]
+            if already:
+                dup += 1
+                duplicates.append({**item, "reason": f"已扣過 {already} 件，不重複扣"})
+                continue
+
+            locked_qty = int(line["qty"] or 0)
+            over = max(0, qty - locked_qty)
+            ts = now_str()
+            self.conn.execute(
+                "INSERT INTO shipment(order_no,raw_sku,sku_id,qty,locked_qty,over_qty,status,"
+                "batch_id,imported_at,note) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (order_no, raw_sku, sku_id, qty, locked_qty, over,
+                 "OVER" if over else "MATCHED", batch_id, ts,
+                 f"超出鎖定量 {over} 件" if over else None))
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'SHIP',?,0,?,?,?,?)",
+                (ts, sku_id, -qty, order_no, batch_id, f"{raw_sku} 出貨", ts))
+            ok += 1
+            qty_ok += qty
+            if over:
+                overs.append({**item, "locked": locked_qty, "over": over})
+
+        self.conn.commit()
+        self._finish_batch(batch_id, ok, dup, len(errors))
+        return {"batch_id": batch_id, "ok": ok, "qty": qty_ok, "dup": dup,
+                "duplicates": duplicates, "errors": errors, "overs": overs, "sheet": sheet}
+
+    def shipment_rows(self, limit: int = 2000):
+        rows = self.conn.execute(
+            "SELECT sh.*, s.code, s.name FROM shipment sh JOIN sku s ON s.id=sh.sku_id"
+            " ORDER BY sh.id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ 採購單
+    def add_purchase(self, consolidation_no: str, items: list[tuple[int, int]],
+                     status: str = "ORDERED", note: str = "") -> dict:
+        consolidation_no = str(consolidation_no).strip()
+        if not consolidation_no:
+            raise ValueError("集運單號不可空白。")
+        for sku_id, qty in items:
+            if qty <= 0:
+                continue
+            row = self.conn.execute(
+                "SELECT id FROM purchase WHERE consolidation_no=? AND sku_id=?",
+                (consolidation_no, sku_id)).fetchone()
+            if row:
+                self.conn.execute("UPDATE purchase SET qty=qty+? WHERE id=?", (qty, row["id"]))
+            else:
+                self.conn.execute(
+                    "INSERT INTO purchase(consolidation_no,sku_id,qty,status,unit_note,created_at)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (consolidation_no, sku_id, qty, status, note, now_str()))
+        self.conn.commit()
+        return {"consolidation_no": consolidation_no, "items": len(items)}
+
+    def import_purchase(self, path: str, status: str = "ORDERED") -> dict:
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        if "consolidation" not in cols:
+            raise ValueError("採購檔需有「集運單號」欄位。")
+        sku_field = "sku" if "sku" in cols else "name"
+        batch_id = self._new_batch("purchase", path, len(sheet["rows"]))
+        new = dup = bad = 0
+        ignored = 0
+        for rec in sheet["rows"]:
+            cons = str(rec.get("consolidation") or "").strip()
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            qty = parse_int(rec.get("qty"))
+            if not cons or not raw_sku or not qty:
+                bad += 1
+                continue
+            if self.is_ignored(raw_sku):
+                ignored += 1
+                continue
+            sku_id, _ = self.resolve_sku(raw_sku, rec.get("image") if "image" in rec else None)
+            row = self.conn.execute(
+                "SELECT id FROM purchase WHERE consolidation_no=? AND sku_id=?",
+                (cons, sku_id)).fetchone()
+            if row:
+                dup += 1
+                self.conn.execute("UPDATE purchase SET qty=qty+? WHERE id=?", (qty, row["id"]))
+            else:
+                self.conn.execute(
+                    "INSERT INTO purchase(consolidation_no,sku_id,qty,status,created_at,batch_id)"
+                    " VALUES(?,?,?,?,?,?)", (cons, sku_id, qty, status, now_str(), batch_id))
+                new += 1
+        self.conn.commit()
+        self._finish_batch(batch_id, new, dup, bad + ignored)
+        return {"batch_id": batch_id, "new": new, "dup": dup, "skipped": bad,
+                "ignored": ignored, "sheet": sheet}
+
+    def receive_purchase(self, consolidation_no: str, sku_id: int | None = None) -> dict:
+        """標記到貨並寫入 PURCHASE_IN 流水（只計一次）。"""
+        sql = "SELECT * FROM purchase WHERE consolidation_no=? AND status='ORDERED'"
+        args: list = [consolidation_no]
+        if sku_id is not None:
+            sql += " AND sku_id=?"
+            args.append(sku_id)
+        rows = self.conn.execute(sql, args).fetchall()
+        total = 0
+        ts = now_str()
+        for r in rows:
+            self.conn.execute("UPDATE purchase SET status='RECEIVED',received_at=? WHERE id=?",
+                              (ts, r["id"]))
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'PURCHASE_IN',?,0,?,NULL,?,?)",
+                (ts, r["sku_id"], r["qty"], consolidation_no, f"採購到貨 {consolidation_no}", ts))
+            total += r["qty"]
+        self.conn.commit()
+        return {"consolidation_no": consolidation_no, "qty": total, "lines": len(rows)}
+
+    def purchase_rows(self, consolidation_no: str | None = None):
+        sql = ("SELECT p.*, s.code, s.name FROM purchase p JOIN sku s ON s.id=p.sku_id")
+        args: list = []
+        if consolidation_no:
+            sql += " WHERE p.consolidation_no=?"
+            args.append(consolidation_no)
+        sql += " ORDER BY p.consolidation_no, s.code"
+        out = []
+        for r in self.conn.execute(sql, args).fetchall():
+            d = dict(r)
+            d["status_text"] = STATUS_TEXT.get(r["status"], r["status"])
+            out.append(d)
+        return out
+
+    def consolidation_groups(self):
+        rows = self.conn.execute(
+            "SELECT consolidation_no, COUNT(*) lines, SUM(qty) qty,"
+            " SUM(CASE WHEN status='RECEIVED' THEN 1 ELSE 0 END) received_lines,"
+            " MIN(created_at) created_at FROM purchase GROUP BY consolidation_no"
+            " ORDER BY consolidation_no DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ 盤點
+    def apply_stocktake(self, ts: str, items: list[tuple[int, int]], label: str,
+                        batch_id: int | None = None) -> dict:
+        ts = parse_dt(ts)
+        diffs = []
+        for sku_id, counted in items:
+            book = self.balance_of(sku_id)
+            diff = counted - book
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'STOCKTAKE',?,?,?,?,?,?)",
+                (ts, sku_id, counted, diff, label, batch_id, f"盤點 {label}", now_str()))
+            diffs.append({"sku_id": sku_id, "book": book, "counted": counted, "diff": diff})
+        self.conn.commit()
+        return {"label": label, "ts": ts, "lines": len(items),
+                "changed": sum(1 for d in diffs if d["diff"] != 0), "diffs": diffs}
+
+    def import_stocktake(self, path: str, label: str | None = None) -> dict:
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        sku_field = "sku" if "sku" in cols else "name"
+        counted_field = "counted" if "counted" in cols else ("qty" if "qty" in cols else None)
+        if counted_field is None:
+            raise ValueError("盤點檔需有「盤點數量」欄位。")
+        label = label or os.path.splitext(os.path.basename(path))[0]
+        batch_id = self._new_batch("stocktake", path, len(sheet["rows"]), note=label,
+                                   fhash=sheet["file_hash"])
+        items = []
+        skipped = []
+        for rec in sheet["rows"]:
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            counted = parse_int(rec.get(counted_field))
+            if not raw_sku or counted is None:
+                skipped.append(raw_sku or "(空白)")
+                continue
+            sku_id, status = self.resolve_sku(raw_sku, rec.get("image") if "image" in rec else None)
+            ts = parse_dt(rec.get("ts")) if "ts" in cols else now_str()
+            items.append((ts, sku_id, counted, raw_sku))
+        # 依時間先後套用，確保「盤點當下帳面」正確
+        items.sort(key=lambda x: x[0])
+        diffs = []
+        for ts, sku_id, counted, raw_sku in items:
+            book = self.balance_of(sku_id)
+            diff = counted - book
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'STOCKTAKE',?,?,?,?,?,?)",
+                (ts, sku_id, counted, diff, label, batch_id, f"{raw_sku} 盤點", now_str()))
+            diffs.append({"sku_id": sku_id, "book": book, "counted": counted, "diff": diff})
+        self.conn.commit()
+        self._finish_batch(batch_id, len(diffs), 0, len(skipped))
+        return {"batch_id": batch_id, "label": label, "lines": len(diffs),
+                "changed": sum(1 for d in diffs if d["diff"] != 0), "skipped": skipped,
+                "diffs": diffs, "sheet": sheet}
+
+    def stocktake_history(self, limit: int = 500):
+        rows = self.conn.execute(
+            "SELECT l.ts,l.ref label,l.qty counted,l.delta diff,s.code,s.name,s.id sku_id"
+            " FROM ledger l JOIN sku s ON s.id=l.sku_id WHERE l.kind='STOCKTAKE'"
+            " ORDER BY l.ts DESC, l.id DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["book"] = r["counted"] - r["diff"]
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------ 計算
+    def balance_of(self, sku_id: int) -> int:
+        """現有庫存（實體在倉）：初始 + 到貨 + 盤點差異 ± 調整 − 已出貨。
+
+        ALLOC（訂單已鎖）不列入：貨還在倉庫，只是被訂單鎖住，從「整倉可用」扣除。
+        """
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(CASE WHEN kind IN ('STOCKTAKE','ALLOC') THEN 0 ELSE qty END),0)"
+            " + COALESCE(SUM(delta),0) AS bal FROM ledger WHERE sku_id=?", (sku_id,)).fetchone()
+        return int(row["bal"] or 0)
+
+    def balances(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT sku_id, COALESCE(SUM(CASE WHEN kind IN ('STOCKTAKE','ALLOC') THEN 0 ELSE qty END),0)"
+            " + COALESCE(SUM(delta),0) AS bal FROM ledger GROUP BY sku_id").fetchall()
+        return {r["sku_id"]: int(r["bal"] or 0) for r in rows}
+
+    def _ledger_sums(self) -> dict[int, dict]:
+        out: dict[int, dict] = defaultdict(lambda: {"init_qty": 0, "alloc_qty": 0, "purchase_in": 0,
+                                                    "stocktake_adj": 0, "adjust": 0, "shipped": 0})
+        rows = self.conn.execute(
+            "SELECT sku_id, kind, SUM(qty) q, SUM(delta) d FROM ledger GROUP BY sku_id, kind")
+        for r in rows.fetchall():
+            d = out[r["sku_id"]]
+            if r["kind"] == "INIT":
+                d["init_qty"] = int(r["q"] or 0)
+            elif r["kind"] == "ALLOC":
+                d["alloc_qty"] = int(r["q"] or 0)
+            elif r["kind"] == "PURCHASE_IN":
+                d["purchase_in"] = int(r["q"] or 0)
+            elif r["kind"] == "STOCKTAKE":
+                d["stocktake_adj"] = int(r["d"] or 0)
+            elif r["kind"] == "ADJUST":
+                d["adjust"] = int(r["q"] or 0)
+            elif r["kind"] == "SHIP":
+                d["shipped"] = int(r["q"] or 0)
+        return out
+
+    def _demand(self) -> dict[int, dict]:
+        out = {}
+        rows = self.conn.execute(
+            "SELECT sku_id, SUM(qty) q, COUNT(DISTINCT order_no) n FROM orders"
+            " WHERE kind='PREORDER' GROUP BY sku_id")
+        for r in rows.fetchall():
+            out[r["sku_id"]] = {"demand": int(r["q"] or 0), "order_count": int(r["n"] or 0)}
+        return out
+
+    def _in_transit(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT sku_id, SUM(qty) q FROM purchase WHERE status='ORDERED' GROUP BY sku_id")
+        return {r["sku_id"]: int(r["q"] or 0) for r in rows.fetchall()}
+
+    def _allocated_and_shipped(self):
+        # 訂單已鎖：逐筆訂單明細計算「還沒出貨的數量」，超出的明細不會吃掉別張訂單的鎖定
+        locked = {r["sku_id"]: int(r["locked"] or 0) for r in self.conn.execute(
+            "SELECT o.sku_id,"
+            " SUM(CASE WHEN o.qty - COALESCE(sh.q,0) > 0 THEN o.qty - COALESCE(sh.q,0) ELSE 0 END)"
+            " AS locked"
+            " FROM orders o"
+            " LEFT JOIN (SELECT order_no, sku_id, SUM(qty) q FROM shipment"
+            "            GROUP BY order_no, sku_id) sh"
+            "   ON sh.order_no=o.order_no AND sh.sku_id=o.sku_id"
+            " WHERE o.kind='ALLOCATED' GROUP BY o.sku_id")}
+        ship = {r["sku_id"]: int(r["q"] or 0) for r in self.conn.execute(
+            "SELECT sku_id, SUM(qty) q FROM shipment GROUP BY sku_id")}
+        return locked, ship
+
+    def overview(self) -> list[dict]:
+        sums = self._ledger_sums()
+        demand = self._demand()
+        transit = self._in_transit()
+        locked_map, shipped = self._allocated_and_shipped()
+        out = []
+        for s in self.conn.execute("SELECT * FROM sku ORDER BY code").fetchall():
+            sid = s["id"]
+            agg = sums.get(sid, {})
+            # 現有庫存 = 初始 + 到貨 + 盤點差異 ± 調整 − 已出貨（訂單已鎖不從這裡扣）
+            stock_now = (agg.get("init_qty", 0) + agg.get("purchase_in", 0)
+                         + agg.get("stocktake_adj", 0) + agg.get("adjust", 0)
+                         + agg.get("shipped", 0))
+            locked = locked_map.get(sid, 0)
+            available = stock_now - locked
+            dem = demand.get(sid, {})
+            brand = (s["brand"] if "brand" in s.keys() else "") or ""
+            need = (max(0, dem.get("demand", 0) - available - transit.get(sid, 0))
+                    if brand else 0)
+            out.append({
+                "id": sid, "code": s["code"], "name": s["name"], "series": s["series"] or "",
+                "brand": brand, "is_tangle": bool(brand), "image_url": s["image_url"],
+                "image_path": s["image_path"], "note": s["note"] or "",
+                "init_qty": agg.get("init_qty", 0),
+                "alloc_qty": agg.get("alloc_qty", 0),
+                "purchase_in": agg.get("purchase_in", 0),
+                "stocktake_adj": agg.get("stocktake_adj", 0), "adjust": agg.get("adjust", 0),
+                "shipped": shipped.get(sid, 0),
+                "stock": stock_now, "locked": locked, "available": available,
+                "preorder_demand": dem.get("demand", 0),
+                "order_count": dem.get("order_count", 0), "in_transit": transit.get(sid, 0),
+                "need_order": need,
+            })
+        return out
+
+    def purchase_need(self) -> list[dict]:
+        rows = [r for r in self.overview()
+                if r["is_tangle"] and (r["preorder_demand"] > 0 or r["in_transit"] > 0 or r["need_order"] > 0)]
+        rows.sort(key=lambda r: (-r["need_order"], -r["preorder_demand"]))
+        return [{"code": r["code"], "name": r["name"], "brand": r["brand"],
+                 "demand": r["preorder_demand"], "stock": r["stock"], "locked": r["locked"],
+                 "available": r["available"], "in_transit": r["in_transit"],
+                 "suggest": r["need_order"],
+                 "order_count": r["order_count"], "sku_id": r["id"]} for r in rows]
+
+    def order_rows(self, kind: str | None = None, limit: int = 5000):
+        sql = ("SELECT o.*, s.code, s.name FROM orders o JOIN sku s ON s.id=o.sku_id")
+        args: list = []
+        if kind:
+            sql += " WHERE o.kind=?"
+            args.append(kind)
+        sql += " ORDER BY o.imported_at DESC, o.order_no LIMIT ?"
+        args.append(limit)
+        out = []
+        for r in self.conn.execute(sql, args).fetchall():
+            d = dict(r)
+            d["kind_text"] = ORDER_KIND_TEXT.get(r["kind"], r["kind"])
+            out.append(d)
+        return out
+
+    def ledger_rows(self, sku_id: int, limit: int = 200):
+        rows = self.conn.execute(
+            "SELECT * FROM ledger WHERE sku_id=? ORDER BY ts DESC, id DESC LIMIT ?",
+            (sku_id, limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["kind_text"] = {"INIT": "初始庫存", "ALLOC": "訂單已鎖", "PURCHASE_IN": "採購到貨",
+                              "STOCKTAKE": "盤點", "ADJUST": "手動調整",
+                              "SHIP": "每日出貨"}.get(r["kind"], r["kind"])
+            out.append(d)
+        return out
+
+    def manual_adjust(self, sku_id: int, qty: int, note: str):
+        ts = now_str()
+        self.conn.execute(
+            "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+            " VALUES(?,?,'ADJUST',?,0,?,NULL,?,?)",
+            (ts, sku_id, qty, "手動調整", note, ts))
+        self.conn.commit()
+
+    def stats(self) -> dict:
+        ov = self.overview()
+        return {
+            "sku_count": len(ov),
+            "tangle_count": sum(1 for r in ov if r["is_tangle"]),
+            "stock_total": sum(r["stock"] for r in ov),
+            "locked_total": sum(r["locked"] for r in ov),
+            "available_total": sum(r["available"] for r in ov),
+            "shipped_total": sum(r["shipped"] for r in ov),
+            "demand_total": sum(r["preorder_demand"] for r in ov),
+            "need_total": sum(r["need_order"] for r in ov),
+            "orders_allocated": self.conn.execute(
+                "SELECT COUNT(*) c FROM orders WHERE kind='ALLOCATED'").fetchone()["c"],
+            "orders_preorder": self.conn.execute(
+                "SELECT COUNT(*) c FROM orders WHERE kind='PREORDER'").fetchone()["c"],
+            "in_transit_total": sum(r["in_transit"] for r in ov),
+        }
+
+    # ------------------------------------------------------------ 查詢輔助（UI 用）
+    def aliases_of(self, sku_id: int):
+        rows = self.conn.execute(
+            "SELECT id,raw_name,norm_raw,source FROM alias WHERE sku_id=? ORDER BY raw_name",
+            (sku_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def all_aliases(self):
+        rows = self.conn.execute(
+            "SELECT a.id,a.raw_name,a.source,s.name,s.code FROM alias a"
+            " JOIN sku s ON s.id=a.sku_id ORDER BY s.code, a.raw_name").fetchall()
+        return [dict(r) for r in rows]
+
+    def sku_label_map(self):
+        return {f"{r['code']} {r['name']}": r["id"] for r in self.overview()}

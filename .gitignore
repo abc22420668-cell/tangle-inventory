@@ -1,0 +1,28 @@
+# 開發環境
+.venv/
+__pycache__/
+*.py[cod]
+*.spec
+build/
+
+# 打包產物（改用 GitHub Releases 發佈）
+dist/
+
+# 本機資料庫與備份（絕不進版控；雲端用私有資料 repo 同步）
+*.db
+*.db-wal
+*.db-shm
+artifacts/*.db
+artifacts/*.db-wal
+artifacts/*.db-shm
+artifacts/
+*.enc
+
+# 雲端同步設定（含 token）
+cloud.json
+
+# 暫存
+scratch/
+.test-tmp*/
+.pytest_cache/
+.coverage
