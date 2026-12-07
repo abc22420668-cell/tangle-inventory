@@ -546,3 +546,40 @@ def test_shuihua_shipped_lands_on_yehai(store, tmp_path):
     assert len(store.overview()) == before
     row = [r for r in store.overview() if r["name"] == "藝術家-夜海"][0]
     assert row["stock"] == 3
+
+
+# ---------------------------------------------------------------- 合併 SKU（v1.4.0）
+def test_merge_sku_moves_records_and_keeps_permanent_alias(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["測試-甲", 5], ["測試-乙", 3]]))
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["M1", "測試-甲", 2], ["M2", "測試-乙", 2]]), "ALLOCATED")
+    before = {r["name"]: r for r in store.overview()}
+    rep = store.merge_sku(before["測試-甲"]["id"], before["測試-乙"]["id"])
+
+    after = {r["name"]: r for r in store.overview()}
+    assert "測試-甲" not in after                      # 來源 SKU 已刪除
+    assert after["測試-乙"]["stock"] == 8              # 5 + 3
+    assert after["測試-乙"]["locked"] == 4             # 2 + 2
+    assert rep["moved"]["orders"] == 1                 # M1 搬到目標
+    assert store.conn.execute("SELECT COUNT(*) c FROM merge_log").fetchone()["c"] == 1
+
+    # 之後再匯入舊名稱 → 自動歸到目標 SKU，不會再分裂
+    store.import_orders(make_xlsx(tmp_path / "b.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["M3", "測試-甲", 1]]), "ALLOCATED")
+    row = [r for r in store.overview() if r["name"] == "測試-乙"][0]
+    assert row["locked"] == 5
+    assert store.conn.execute(
+        "SELECT COUNT(*) c FROM sku WHERE name='測試-甲'").fetchone()["c"] == 0
+
+
+def test_merge_sku_rejects_same_or_missing(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["測試-甲", 1]]))
+    sid = [r for r in store.overview() if r["name"] == "測試-甲"][0]["id"]
+    for args in ((sid, sid), (sid, 999999), (999999, sid)):
+        try:
+            store.merge_sku(*args)
+            raise AssertionError("應該要拒絕")
+        except ValueError:
+            pass

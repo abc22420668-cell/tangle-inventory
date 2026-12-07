@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS alias (
 );
 CREATE INDEX IF NOT EXISTS idx_alias_norm ON alias(norm_raw);
 
+CREATE TABLE IF NOT EXISTS merge_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_code    TEXT, src_name TEXT, src_id INTEGER,
+    dst_code    TEXT, dst_name TEXT, dst_id INTEGER,
+    moved       TEXT,           -- JSON：各表搬移筆數
+    merged_at   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT

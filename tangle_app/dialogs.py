@@ -650,3 +650,97 @@ class LockBreakdownDialog(BaseDialog):
         ttk.Label(bar, text=f"{len(info['lines'])} 筆尚未出貨的訂單明細"
                              "（黃色＝預購）。已出貨的訂單已自動從鎖定移除。").pack(side="left")
         ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+
+
+class MergeSkuDialog(BaseDialog):
+    """合併 SKU：把「來源」併進「目標」，搬紀錄並建立永久對照。"""
+
+    def __init__(self, master, store):
+        super().__init__(master, "合併 SKU（同一商品的不同名稱）", "760x520")
+        self.store = store
+        rows = store.overview()
+        self.sku_map = {f"{r['code']}　{r['name']}（庫存 {r['stock']}）": r for r in rows}
+        values = list(self.sku_map.keys())
+
+        head = ttk.Frame(self, padding=(14, 12))
+        head.pack(fill="x")
+        ttk.Label(head, text="把兩個其實是同一款商品的 SKU 合併成一個",
+                  font=("", 12, "bold")).pack(anchor="w")
+        ttk.Label(head, justify="left", wraplength=700, foreground="#555",
+                  text=("合併後：來源的訂單／出貨／流水／採購全部搬到目標，"
+                        "來源 SKU 會被刪除，並且建立永久對照——\n"
+                        "之後 Excel 再出現來源名稱（或它的各種寫法）都會自動算在目標 SKU 上。")
+                  ).pack(anchor="w", pady=(4, 0))
+
+        body = ttk.Frame(self, padding=(14, 4))
+        body.pack(fill="x")
+        ttk.Label(body, text="來源 SKU（會被合併掉）", font=("", 10, "bold")).grid(row=0, column=0, sticky="w", pady=(6, 2))
+        self.src_var = tk.StringVar()
+        self.src_cb = ttk.Combobox(body, textvariable=self.src_var, values=values, width=54, state="readonly")
+        self.src_cb.grid(row=1, column=0, sticky="w")
+        ttk.Label(body, text="→", font=("", 14, "bold")).grid(row=1, column=1, padx=10)
+        ttk.Label(body, text="目標 SKU（保留這個）", font=("", 10, "bold")).grid(row=0, column=2, sticky="w", pady=(6, 2))
+        self.dst_var = tk.StringVar()
+        self.dst_cb = ttk.Combobox(body, textvariable=self.dst_var, values=values, width=54, state="readonly")
+        self.dst_cb.grid(row=1, column=2, sticky="w")
+
+        self.preview = tk.Text(self, height=9, wrap="word", relief="flat", background="#F7F7F7",
+                               font=("", 10))
+        self.preview.pack(fill="x", padx=14, pady=10)
+        self.preview.configure(state="disabled")
+        self.src_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
+        self.dst_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
+
+        bar = ttk.Frame(self, padding=(14, 6))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="合併", command=self._do_merge).pack(side="right", padx=8)
+
+    def _pick(self):
+        src = self.sku_map.get(self.src_var.get())
+        dst = self.sku_map.get(self.dst_var.get())
+        return src, dst
+
+    def _update_preview(self):
+        src, dst = self._pick()
+        self.preview.configure(state="normal")
+        self.preview.delete("1.0", "end")
+        if not src or not dst:
+            self.preview.insert("1.0", "請先選來源與目標 SKU。")
+        elif src["id"] == dst["id"]:
+            self.preview.insert("1.0", "來源與目標是同一個 SKU，請重新選擇。")
+        else:
+            lines = []
+            for label, row in (("來源", src), ("目標", dst)):
+                lines.append(
+                    f"{label}：{row['code']} {row['name']}｜現有庫存 {row['stock']}"
+                    f"｜訂單已鎖 {row['locked']}｜預購 {row['preorder_demand']}")
+            lines.append("")
+            lines.append("合併後：來源的紀錄全部歸到目標、來源 SKU 刪除，並建立永久對照。")
+            lines.append("此動作不會刪除任何訂單／出貨紀錄，只會改變它們歸屬的 SKU。")
+            self.preview.insert("1.0", chr(10).join(lines))
+        self.preview.configure(state="disabled")
+
+    def _do_merge(self):
+        src, dst = self._pick()
+        if not src or not dst:
+            messagebox.showinfo("合併 SKU", "請先選來源與目標 SKU。", parent=self)
+            return
+        if src["id"] == dst["id"]:
+            messagebox.showinfo("合併 SKU", "來源與目標是同一個 SKU。", parent=self)
+            return
+        ok = messagebox.askyesno(
+            "確認合併",
+            f"要把「{src['code']} {src['name']}」合併到「{dst['code']} {dst['name']}」嗎？\n\n"
+            f"• 來源的訂單／出貨／流水／採購會搬到目標\n"
+            f"• 來源 SKU 會被刪除\n"
+            f"• 之後匯入出現「{src['name']}」會自動算在「{dst['name']}」\n\n"
+            "（建議先備份；程式每次啟動與匯入前都會自動備份）", parent=self)
+        if not ok:
+            return
+        try:
+            self.result = self.store.merge_sku(src["id"], dst["id"])
+        except Exception as exc:
+            messagebox.showerror("合併失敗", str(exc), parent=self)
+            return
+        self.destroy()

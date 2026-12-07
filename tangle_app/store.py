@@ -102,6 +102,81 @@ class Store:
         row = self.conn.execute("SELECT id FROM sku ORDER BY id DESC LIMIT 1").fetchone()
         return f"T{(row['id'] + 1) if row else 1:04d}"
 
+    def merge_sku(self, src_id: int, dst_id: int) -> dict:
+        """把來源 SKU 併入目標 SKU（同一商品不同名字時使用）。
+
+        - 訂單／出貨／庫存流水／採購單全部搬到目標 SKU
+        - 來源 SKU 的所有名稱與別名，改指向目標 SKU（永久對照，之後匯入自動歸位）
+        - 來源 SKU 本身刪除，並留下 merge_log 供查詢
+        """
+        if int(src_id) == int(dst_id):
+            raise ValueError("來源與目標是同一個 SKU。")
+        src = self.conn.execute("SELECT * FROM sku WHERE id=?", (src_id,)).fetchone()
+        dst = self.conn.execute("SELECT * FROM sku WHERE id=?", (dst_id,)).fetchone()
+        if src is None or dst is None:
+            raise ValueError("找不到指定的 SKU（可能已被合併）。")
+
+        moved = {}
+        # 1) 訂單：同一「訂單號＋原始字串」若兩邊都有 → 併數量，避免唯一鍵衝突
+        clash = self.conn.execute(
+            "SELECT s.id sid, d.id did FROM orders s JOIN orders d"
+            "  ON d.order_no=s.order_no AND d.raw_sku=s.raw_sku AND d.sku_id=?"
+            " WHERE s.sku_id=?", (dst_id, src_id)).fetchall()
+        for row in clash:
+            qty = self.conn.execute("SELECT qty FROM orders WHERE id=?", (row["sid"],)).fetchone()["qty"]
+            self.conn.execute("UPDATE orders SET qty=qty+? WHERE id=?", (qty, row["did"]))
+            self.conn.execute("DELETE FROM orders WHERE id=?", (row["sid"],))
+        moved["orders"] = self.conn.execute(
+            "UPDATE orders SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
+
+        # 2) 出貨：同樣先解唯一鍵衝突（保留目標那筆，來源重複筆只記錄不重複計）
+        clash = self.conn.execute(
+            "SELECT s.id sid FROM shipment s JOIN shipment d"
+            "  ON d.order_no=s.order_no AND d.raw_sku=s.raw_sku AND d.sku_id=?"
+            " WHERE s.sku_id=?", (dst_id, src_id)).fetchall()
+        dropped_ship = 0
+        for row in clash:
+            self.conn.execute("DELETE FROM shipment WHERE id=?", (row["sid"],))
+            dropped_ship += 1
+        moved["shipment"] = self.conn.execute(
+            "UPDATE shipment SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
+        moved["shipment_dropped"] = dropped_ship
+
+        # 3) 流水與採購：直接搬
+        moved["ledger"] = self.conn.execute(
+            "UPDATE ledger SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
+        moved["purchase"] = self.conn.execute(
+            "UPDATE purchase SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
+
+        # 4) 對照：來源 SKU 的名稱、代碼、以及它原有的別名，全部指向目標（永久對照）
+        raw_names = {src["name"], src["code"], src["name"].replace("-", " ")}
+        for r in self.conn.execute("SELECT raw_name FROM alias WHERE sku_id=?", (src_id,)).fetchall():
+            raw_names.add(r["raw_name"])
+        self.conn.execute("DELETE FROM alias WHERE sku_id=?", (src_id,))
+        added = 0
+        for raw in sorted(n for n in raw_names if n):
+            try:
+                self._add_alias(raw, dst_id, "merge", 1.0)
+                added += 1
+            except Exception:
+                pass
+        moved["aliases"] = added
+
+        # 5) 合併紀錄 + 刪除來源
+        import json
+        ts = now_str()
+        self.conn.execute(
+            "INSERT INTO merge_log(src_code,src_name,src_id,dst_code,dst_name,dst_id,moved,merged_at)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (src["code"], src["name"], src_id, dst["code"], dst["name"], dst_id,
+             json.dumps(moved, ensure_ascii=False), ts))
+        # 目標 SKU 若沒有圖片，接手來源的圖片
+        if not (dst["image_url"] or "").strip() and (src["image_url"] or "").strip():
+            self.conn.execute("UPDATE sku SET image_url=? WHERE id=?", (src["image_url"], dst_id))
+        self.conn.execute("DELETE FROM sku WHERE id=?", (src_id,))
+        self.conn.commit()
+        return {"src": dict(src), "dst": dict(dst), "moved": moved, "merged_at": ts}
+
     def create_sku(self, name: str, is_tangle: bool | None = None,
                    image_url: str | None = None, note: str | None = None,
                    brand: str | None = None) -> int:
@@ -290,18 +365,6 @@ class Store:
                     "cand_name": cands[0][1], "cand_id": cands[0][2],
                 })
         return out
-
-    def merge_sku(self, src_id: int, dst_id: int):
-        """把 src 的別名／訂單／流水／採購全部改掛到 dst，然後刪除 src。"""
-        if src_id == dst_id:
-            return
-        c = self.conn
-        c.execute("UPDATE alias SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
-        c.execute("UPDATE orders SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
-        c.execute("UPDATE ledger SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
-        c.execute("UPDATE purchase SET sku_id=? WHERE sku_id=?", (dst_id, src_id))
-        c.execute("DELETE FROM sku WHERE id=?", (src_id,))
-        c.commit()
 
     def set_alias(self, raw: str, sku_id: int, source: str = "manual"):
         raw = str(raw).strip()

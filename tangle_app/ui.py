@@ -137,7 +137,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.3.2")
+        self.title("Tangle 庫存／採購管理系統 v1.4.0")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -659,6 +659,7 @@ class MainWindow(tk.Tk):
         self.map_combo = ttk.Combobox(bar, textvariable=self.map_sku_var, width=46, state="readonly")
         self.map_combo.pack(side="left")
         ttk.Button(bar, text="套用對照", command=self.act_apply_mapping).pack(side="left", padx=6)
+        ttk.Button(bar, text="合併 SKU…", command=self.act_merge_skus).pack(side="left", padx=(18, 6))
 
         ttk.Label(page_alias, text="全部別名對照表", font=f(True)).pack(anchor="w", padx=8, pady=(10, 0))
         bar2 = ttk.Frame(page_alias, padding=(6, 4))
@@ -1046,6 +1047,23 @@ class MainWindow(tk.Tk):
         self._mutated()
 
     @write_action
+    def act_merge_skus(self):
+        """把兩個其實是同一商品的 SKU 合併（搬紀錄＋永久對照）。"""
+        from .dialogs import MergeSkuDialog
+        rep = MergeSkuDialog(self, self.store).show()
+        if not rep:
+            return
+        self.refresh_all()
+        m = rep["moved"]
+        messagebox.showinfo(
+            "合併完成",
+            f"{rep['src']['code']} {rep['src']['name']} → {rep['dst']['code']} {rep['dst']['name']}\n\n"
+            f"搬移：訂單 {m.get('orders', 0)} 筆｜出貨 {m.get('shipment', 0)} 筆"
+            f"｜流水 {m.get('ledger', 0)} 筆｜採購 {m.get('purchase', 0)} 筆\n"
+            f"建立永久對照 {m.get('aliases', 0)} 條（之後匯入會自動歸到目標 SKU）")
+        self.status_var.set(
+            f"已合併 SKU：{rep['src']['name']} → {rep['dst']['name']}")
+
     def act_apply_mapping(self):
         row = self.pending_table.selected() or self.alias_table.selected()
         if not row or not self.map_sku_var.get():
@@ -1302,7 +1320,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.3.2\n\n"
+            "Tangle 庫存／採購管理系統 v1.4.0\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")
