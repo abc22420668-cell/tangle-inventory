@@ -1119,6 +1119,8 @@ class MainWindow(tk.Tk):
                         messagebox.showinfo("已下載", "已採用雲端版本（本機原檔已備份在 backups 資料夾）。")
             except Exception as exc:
                 messagebox.showerror("同步失敗", str(exc))
+        elif pull.get("action") == "none":
+            self.status_var.set(f"雲端已是最新（{datetime.now().strftime('%H:%M')}）")
         elif pull.get("action") == "error":
             messagebox.showwarning("雲端同步失敗", pull.get("reason", ""))
 
