@@ -28,6 +28,14 @@ class BaseDialog(tk.Toplevel):
         self.result = None
         self.resizable(True, True)
         self.grab_set()
+        self.footer = None
+        self.after(30, self._place)
+
+    def make_footer(self, padding=(12, 8)):
+        """先保留底部動作列空間（要在其他 widget 之前呼叫），內容再多也不會被擠出畫面。"""
+        self.footer = ttk.Frame(self, padding=padding)
+        self.footer.pack(side="bottom", fill="x")
+        return self.footer
 
     def show(self):
         self.wait_window()
@@ -40,12 +48,30 @@ class BaseDialog(tk.Toplevel):
         y = (self.winfo_screenheight() - h) // 3
         self.geometry(f"+{x}+{y}")
 
+    def _place(self):
+        """置中，並確保整個視窗（含底部按鈕）不超出螢幕。"""
+        try:
+            self.update_idletasks()
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            w, h = self.winfo_width(), self.winfo_height()
+            nw, nh = min(w, sw - 60), min(h, sh - 90)
+            if (nw, nh) != (w, h):
+                self.geometry(f"{nw}x{nh}")
+                self.update_idletasks()
+                w, h = self.winfo_width(), self.winfo_height()
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - h) // 3)
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
 
 class ImportPreviewDialog(BaseDialog):
     """匯入前預覽：顯示自動辨識結果與前幾列，避免匯錯檔。"""
 
     def __init__(self, master, path: str, sheet: dict, action: str):
         super().__init__(master, "匯入預覽", "880x620")
+        self.make_footer()
         self.path = path
         self.sheet = sheet
         self.action = action
@@ -134,8 +160,7 @@ class ImportPreviewDialog(BaseDialog):
         if warn:
             ttk.Label(self, text=warn, foreground="#B00020", wraplength=820).pack(fill="x", padx=10)
 
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=10, pady=10)
+        bar = self.footer
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="開始匯入", command=self._ok).pack(side="right", padx=8)
 
@@ -166,6 +191,7 @@ class PurchaseDialog(BaseDialog):
 
     def __init__(self, master, store, preset: dict | None = None):
         super().__init__(master, "建立採購單", "900x620")
+        self.make_footer()
         self.store = store
         self.lines: dict[int, int] = {}
         self.sku_map: dict[str, int] = {}
@@ -209,8 +235,7 @@ class PurchaseDialog(BaseDialog):
 
         self.total_var = tk.StringVar(value="合計 0 件 / 0 種")
         ttk.Label(self, textvariable=self.total_var).pack(fill="x", padx=12)
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=10, pady=10)
+        bar = self.footer
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="建立採購單", command=self._ok).pack(side="right", padx=8)
 
@@ -286,6 +311,7 @@ class StocktakeDialog(BaseDialog):
 
     def __init__(self, master, store):
         super().__init__(master, "手動盤點", "900x620")
+        self.make_footer()
         self.store = store
         self.lines: dict[int, int] = {}
         pad = {"padx": 10, "pady": 4}
@@ -329,8 +355,7 @@ class StocktakeDialog(BaseDialog):
         self.tree.pack(side="left", fill="both", expand=True, padx=6, pady=6)
         ttk.Scrollbar(body, orient="vertical", command=self.tree.yview).pack(side="left", fill="y")
 
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=10, pady=10)
+        bar = self.footer
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="套用盤點", command=self._ok).pack(side="right", padx=8)
 
@@ -418,6 +443,7 @@ class ShipmentResultDialog(BaseDialog):
 
     def __init__(self, master, rep: dict):
         super().__init__(master, "每日出貨匯入結果", "900x600")
+        self.make_footer()
         head = ttk.Frame(self, padding=(12, 10))
         head.pack(fill="x")
         arr = rep.get("arrival") or {}
@@ -476,8 +502,7 @@ class ShipmentResultDialog(BaseDialog):
         tree.pack(side="left", fill="both", expand=True)
         ttk.Scrollbar(body, orient="vertical", command=tree.yview).pack(side="left", fill="y")
 
-        bar = ttk.Frame(self, padding=(12, 8))
-        bar.pack(fill="x")
+        bar = self.footer
         ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
 
 
@@ -605,6 +630,7 @@ class LockBreakdownDialog(BaseDialog):
         from .ui import DataTable
         from .store import ORDER_KIND_TEXT
         super().__init__(master, f"訂單已鎖明細 — {sku_row['name']}", "1000x620")
+        self.make_footer()
         self._center()
         info = store.locked_breakdown(sku_row["id"])
 
@@ -645,8 +671,7 @@ class LockBreakdownDialog(BaseDialog):
             "tags": ("need",) if ln["kind"] == "PREORDER" else (),
         } for ln in info["lines"]])
 
-        bar = ttk.Frame(self, padding=(12, 6))
-        bar.pack(fill="x")
+        bar = self.footer
         ttk.Label(bar, text=f"{len(info['lines'])} 筆尚未出貨的訂單明細"
                              "（黃色＝預購）。已出貨的訂單已自動從鎖定移除。").pack(side="left")
         ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
@@ -657,6 +682,7 @@ class MergeSkuDialog(BaseDialog):
 
     def __init__(self, master, store):
         super().__init__(master, "合併 SKU（同一商品的不同名稱）", "760x520")
+        self.make_footer()
         self.store = store
         rows = store.overview()
         self.sku_map = {f"{r['code']}　{r['name']}（庫存 {r['stock']}）": r for r in rows}
@@ -691,8 +717,7 @@ class MergeSkuDialog(BaseDialog):
         self.src_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
         self.dst_cb.bind("<<ComboboxSelected>>", lambda e: self._update_preview())
 
-        bar = ttk.Frame(self, padding=(14, 6))
-        bar.pack(fill="x", side="bottom")
+        bar = self.footer
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="合併", command=self._do_merge).pack(side="right", padx=8)
 
@@ -754,6 +779,7 @@ class PurchaseEntryDialog(BaseDialog):
     def __init__(self, master, store):
         from .ui import DataTable
         super().__init__(master, "新增採購單（手動輸入）", "820x600")
+        self.make_footer()
         self.store = store
         self.lines: list[tuple[int, int]] = []
         rows = store.overview()
@@ -802,8 +828,7 @@ class PurchaseEntryDialog(BaseDialog):
         self.table = DataTable(self, cols, height=10)
         self.table.pack(fill="both", expand=True, padx=14, pady=8)
 
-        bar = ttk.Frame(self, padding=(14, 8))
-        bar.pack(fill="x", side="bottom")
+        bar = self.footer
         ttk.Button(bar, text="刪除所選", command=self._del_line).pack(side="left")
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="儲存採購單", command=self._save).pack(side="right", padx=8)
@@ -916,6 +941,7 @@ class ConsolidationDialog(BaseDialog):
     def __init__(self, master, store):
         from .ui import DataTable
         super().__init__(master, "在途｜設定集運單號", "880x620")
+        self.make_footer()
         self.store = store
         head = ttk.Frame(self, padding=(14, 12))
         head.pack(fill="x")
@@ -945,8 +971,7 @@ class ConsolidationDialog(BaseDialog):
         self.total = tk.StringVar()
         self.total.set(f"目前在途、尚未分配集運單：{len(self.orders)} 張採購訂單"
                        f"／{sum(o['qty'] for o in self.orders)} 件")
-        bar = ttk.Frame(self, padding=(14, 8))
-        bar.pack(fill="x", side="bottom")
+        bar = self.footer
         ttk.Label(bar, textvariable=self.total).pack(side="left")
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="確定", command=self._ok).pack(side="right", padx=8)
