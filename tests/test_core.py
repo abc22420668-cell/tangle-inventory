@@ -522,3 +522,27 @@ def test_shipment_clears_lock_and_reduces_both_columns(store, tmp_path):
     assert after["舒心-粉"]["stock"] == 10
     info = store.locked_breakdown(after["金屬-銀"]["id"])
     assert info["lines"] == []                      # 已出貨，不再列在鎖定明細
+
+
+# ---------------------------------------------------------------- 水花＝夜海（同一商品）
+def test_shuihua_and_yehai_are_same_sku(store):
+    """藝術家-水花 與 藝術家-夜海 是同一商品 → 任何寫法都歸到同一個 SKU。"""
+    a, _ = store.resolve_sku("tangle扭扭樂-藝術家-水花", None, auto_create=True)
+    b, _ = store.resolve_sku("藝術家-夜海", None, auto_create=True)
+    c, _ = store.resolve_sku("Tangle扭扭樂-藝術家系列-水花", None, auto_create=True)
+    assert a is not None and a == b == c
+    name = store.conn.execute("SELECT name FROM sku WHERE id=?", (a,)).fetchone()["name"]
+    assert name == "藝術家-夜海"
+
+
+def test_shuihua_shipped_lands_on_yehai(store, tmp_path):
+    """已出貨表寫「水花」→ 扣的是「夜海」的庫存，不會另建 SKU。"""
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["藝術家-夜海", 5]]))
+    before = len(store.overview())
+    rep = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["SH-1", "tangle扭扭樂-藝術家-水花", 2]]))
+    assert rep["ok"] == 1 and not rep["new_skus"]
+    assert len(store.overview()) == before
+    row = [r for r in store.overview() if r["name"] == "藝術家-夜海"][0]
+    assert row["stock"] == 3

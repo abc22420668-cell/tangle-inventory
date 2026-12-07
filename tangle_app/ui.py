@@ -137,7 +137,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.3.1")
+        self.title("Tangle 庫存／採購管理系統 v1.3.2")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -1302,7 +1302,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.3.1\n\n"
+            "Tangle 庫存／採購管理系統 v1.3.2\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")
