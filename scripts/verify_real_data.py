@@ -299,6 +299,46 @@ check("標記到貨後現有庫存增加正確數量", got["qty"] == sum(r["sugg
 check("到貨後不再計入在途",
       all(r["in_transit"] == 0 for r in store.overview() if r["id"] in before_stock))
 
+# ---------------------------------------------------------------- 到貨（分批／超出／同日）
+new_cons = "TEST-JY-0002"
+pick = need_rows[0]
+store.add_purchase(new_cons, [(pick["sku_id"], 10)])
+base_row = next(r for r in store.overview() if r["id"] == pick["sku_id"])
+half = store.import_arrivals(write_xlsx(os.path.join(db_dir, "到貨_分批1.xlsx"),
+                            ["集运单号", "商品SKU", "数量"],
+                            [(new_cons, pick["name"], 4)]))
+mid = next(r for r in store.overview() if r["id"] == pick["sku_id"])
+check("到貨（分批）：現有庫存 +數量、在途 −數量",
+      half["ok"] == 1 and mid["stock"] == base_row["stock"] + 4
+      and mid["in_transit"] == base_row["in_transit"] - 4,
+      f"{pick['name']} 庫存 {base_row['stock']}→{mid['stock']}，在途 {base_row['in_transit']}→{mid['in_transit']}")
+
+over = store.import_arrivals(write_xlsx(os.path.join(db_dir, "到貨_超出.xlsx"),
+                            ["集运单号", "商品SKU", "数量"],
+                            [(new_cons, pick["name"], 8)]))
+after_arr = next(r for r in store.overview() if r["id"] == pick["sku_id"])
+check("到貨：超出採購量仍照收並標記",
+      over["ok"] == 1 and over["overs"] and over["overs"][0]["over"] == 2
+      and after_arr["stock"] == mid["stock"] + 8 and after_arr["in_transit"] == 0,
+      f"超出 {over['overs'][0]['over'] if over['overs'] else 0} 件；庫存 {mid['stock']}→{after_arr['stock']}，在途→0")
+
+# 同一天：出貨 + 到貨 同時套用
+store.import_orders(write_xlsx(os.path.join(db_dir, "同日_已安排.xlsx"),
+                    ["订单号", "商品SKU", "数量"], [("SAME-DAY-1", pick["name"], 3)]), "ALLOCATED")
+pre_ship = next(r for r in store.overview() if r["id"] == pick["sku_id"])
+store.add_purchase("TEST-JY-0003", [(pick["sku_id"], 5)])
+ship_same = store.import_shipments(write_xlsx(os.path.join(db_dir, "同日_出貨.xlsx"),
+                                  ["订单号", "商品SKU", "数量"], [("SAME-DAY-1", pick["name"], 3)]))
+arr_same = store.import_arrivals(write_xlsx(os.path.join(db_dir, "同日_到貨.xlsx"),
+                                ["集运单号", "商品SKU", "数量"], [("TEST-JY-0003", pick["name"], 5)]))
+post = next(r for r in store.overview() if r["id"] == pick["sku_id"])
+check("同一天同時出貨與到貨：三個數字都正確",
+      ship_same["ok"] == 1 and arr_same["ok"] == 1
+      and post["stock"] == pre_ship["stock"] - 3 + 5
+      and post["locked"] == 0 and post["in_transit"] == 0,
+      f"庫存 {pre_ship['stock']}→{post['stock']}，已鎖 {pre_ship['locked']}→{post['locked']}，"
+      f"在途 {pre_ship['in_transit']}→{post['in_transit']}")
+
 # ---------------------------------------------------------------- 盤點
 sku = store.overview()[0]
 before_bal = store.balance_of(sku["id"])

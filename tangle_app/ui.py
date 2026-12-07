@@ -134,7 +134,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.1.2")
+        self.title("Tangle 庫存／採購管理系統 v1.1.3")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -174,6 +174,7 @@ class MainWindow(tk.Tk):
         imp.add_command(label="匯入採購單（集運單號）…", command=lambda: self.act_import("purchase"))
         imp.add_command(label="匯入盤點…", command=lambda: self.act_import("stocktake"))
         imp.add_command(label="匯入每日出貨表…", command=lambda: self.act_import("shipment"))
+        imp.add_command(label="匯入到貨表（採購到貨）…", command=lambda: self.act_import("arrival"))
         m.add_cascade(label="匯入", menu=imp)
         setting_menu = tk.Menu(m, tearoff=0)
         setting_menu.add_command(label="雲端同步設定（GitHub）…", command=self.act_cloud_settings)
@@ -197,6 +198,7 @@ class MainWindow(tk.Tk):
             ("④ 建立／匯入採購單", lambda: self.act_import("purchase")),
             ("⑤ 盤點", lambda: self.act_import("stocktake")),
             ("⑥ 匯入每日出貨表", lambda: self.act_import("shipment")),
+            ("⑦ 匯入到貨表", lambda: self.act_import("arrival")),
         ]
         for text, cmd in btns:
             b = ttk.Button(bar, text=text, command=cmd)
@@ -492,8 +494,10 @@ class MainWindow(tk.Tk):
         self.purchase_table.pack(fill="both", expand=True)
         paned.add(up, weight=1)
         down = ttk.Frame(paned)
-        cols2 = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 340, "w"),
-                 ("qty", "數量", 80, "center"), ("status_text", "狀態", 120, "center"),
+        cols2 = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 320, "w"),
+                 ("qty", "採購數量", 90, "center"), ("received_qty", "已到貨", 80, "center"),
+                 ("in_transit", "在途", 70, "center"),
+                 ("status_text", "狀態", 120, "center"),
                  ("created_at", "建立時間", 150, "center"), ("received_at", "到貨時間", 150, "center")]
         self.purchase_items = DataTable(down, cols2, height=10)
         self.purchase_items.pack(fill="both", expand=True)
@@ -505,8 +509,11 @@ class MainWindow(tk.Tk):
         items = self.store.purchase_rows(row["consolidation_no"])
         self.purchase_items.set_rows([{
             "iid": str(r["id"]), "code": r["code"], "name": r["name"], "qty": r["qty"],
+            "received_qty": r.get("received_qty", 0),
+            "in_transit": max(0, r["qty"] - r.get("received_qty", 0)),
             "status_text": r["status_text"], "created_at": r["created_at"],
             "received_at": r["received_at"] or "",
+            "tags": ("need",) if r["status"] == "ORDERED" and r.get("received_qty") else (),
         } for r in items])
 
     def refresh_purchase(self):
@@ -762,6 +769,23 @@ class MainWindow(tk.Tk):
                 ship_rep = self.store.import_shipments(path)
                 msg = (f"每日出貨匯入：相符 {ship_rep['ok']} 筆／{ship_rep['qty']} 件，"
                        f"重複 {ship_rep['dup']} 筆，錯誤 {len(ship_rep['errors'])} 筆")
+                # 同一次也匯入到貨表（＋現有庫存、−在途）
+                arrival_path = (opts or {}).get("arrival_path") or ""
+                if arrival_path:
+                    try:
+                        ship_rep["arrival"] = self.store.import_arrivals(arrival_path)
+                    except Exception as exc:
+                        ship_rep["arrival"] = {"ok": 0, "qty": 0, "dup": 0,
+                                               "errors": [{"consolidation_no": "", "raw_sku": "",
+                                                           "qty": "", "reason": f"到貨表匯入失敗：{exc}"}],
+                                               "overs": []}
+                    arr = ship_rep["arrival"]
+                    msg += f"；同時到貨 {arr['ok']} 筆／{arr['qty']} 件"
+            elif action == "arrival":
+                arrival_rep = self.store.import_arrivals(
+                    path, allow_unordered=(opts or {}).get("allow_unordered", False))
+                msg = (f"到貨匯入：計入 {arrival_rep['ok']} 筆／{arrival_rep['qty']} 件，"
+                       f"重複／已收滿 {arrival_rep['dup']} 筆，錯誤 {len(arrival_rep['errors'])} 筆")
             else:
                 return
         except Exception as exc:
@@ -778,7 +802,7 @@ class MainWindow(tk.Tk):
     def _tab_for(self, action: str):
         return {"inventory": self.tab_inventory, "orders": self.tab_orders,
                 "purchase": self.tab_purchase, "stocktake": self.tab_stocktake,
-                "shipment": self.tab_orders}[action]
+                "shipment": self.tab_orders, "arrival": self.tab_purchase}[action]
 
     @write_action
     def act_new_purchase(self):

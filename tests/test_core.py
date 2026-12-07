@@ -357,3 +357,80 @@ def test_restore_ignore_allows_import_again(store, tmp_path):
     store.remove_ignore("刮畫-大號（刮畫+竹筆）")
     rep = store.import_orders(f, "PREORDER")
     assert rep["new"] == 1 and rep["ignored"] == 0
+
+
+# ---------------------------------------------------------------- 到貨（分批／超出／無採購單）
+def _purchase_setup(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 5]]))
+    sku = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    store.add_purchase("JY100", [(sku["id"], 10)])
+    return sku
+
+
+def test_arrival_partial_then_full(store, tmp_path):
+    sku = _purchase_setup(store, tmp_path)
+    r1 = store.import_arrivals(make_xlsx(tmp_path / "a1.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["JY100", "tangle-金屬款-銀色", 4]]))
+    assert r1["ok"] == 1 and r1["qty"] == 4
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 9            # 5 + 4
+    assert row["in_transit"] == 6       # 10 − 4
+    assert row["locked"] == 0
+
+    r2 = store.import_arrivals(make_xlsx(tmp_path / "a2.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["JY100", "tangle-金屬款-銀色", 6]]))
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert r2["ok"] == 1 and row["stock"] == 15 and row["in_transit"] == 0
+    assert store.purchase_rows("JY100")[0]["status"] == "RECEIVED"
+
+
+def test_arrival_over_quantity_received_and_flagged(store, tmp_path):
+    _purchase_setup(store, tmp_path)
+    rep = store.import_arrivals(make_xlsx(tmp_path / "a.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["JY100", "tangle-金屬款-銀色", 12]]))
+    assert rep["ok"] == 1 and rep["overs"][0]["over"] == 2
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 17 and row["in_transit"] == 0
+
+
+def test_arrival_unknown_purchase_not_counted(store, tmp_path):
+    _purchase_setup(store, tmp_path)
+    rep = store.import_arrivals(make_xlsx(tmp_path / "a.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["NOPE", "tangle-金屬款-銀色", 3]]))
+    assert rep["ok"] == 0 and len(rep["errors"]) == 1
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 5 and row["in_transit"] == 10
+
+
+def test_arrival_allow_unordered(store, tmp_path):
+    _purchase_setup(store, tmp_path)
+    rep = store.import_arrivals(make_xlsx(tmp_path / "a.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["NOPE", "tangle-金屬款-銀色", 3]]), allow_unordered=True)
+    assert rep["ok"] == 1 and rep["qty"] == 3
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 8            # 5 + 3
+    assert row["in_transit"] == 10      # 沒有對應採購單，在途不變
+
+
+def test_shipment_and_arrival_same_day(store, tmp_path):
+    """同一天：出貨 −(現有庫存/訂單已鎖)，到貨 +(現有庫存) −(在途)。"""
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 20]]))
+    store.import_orders(make_xlsx(tmp_path / "o.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-金屬款-銀色", 5]]), "ALLOCATED")
+    sku = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    store.add_purchase("JY200", [(sku["id"], 8)])
+
+    before = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    ship = store.import_shipments(make_xlsx(tmp_path / "s.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["O1", "tangle-金屬款-銀色", 5]]))
+    arr = store.import_arrivals(make_xlsx(tmp_path / "a.xlsx", [
+        ["集运单号", "商品SKU", "数量"], ["JY200", "tangle-金屬款-銀色", 8]]))
+    after = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+
+    assert ship["ok"] == 1 and arr["ok"] == 1
+    assert after["stock"] == before["stock"] - 5 + 8      # 20 − 5 + 8 = 23
+    assert after["locked"] == 0                            # 已出貨解除鎖定
+    assert after["in_transit"] == 0                        # 到貨清掉在途
+    assert after["available"] == 23

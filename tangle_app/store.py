@@ -50,7 +50,13 @@ class Store:
         self.conn = connect(self.db_path)
 
     def _migrate(self):
-        """舊版資料庫升級：新增品牌欄位、出貨表。不會刪除任何既有資料。"""
+        """舊版資料庫升級：新增品牌欄位、出貨表、採購已到貨數量。不會刪除任何既有資料。"""
+        pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(purchase)").fetchall()}
+        if pcols and "received_qty" not in pcols:
+            self.conn.execute("ALTER TABLE purchase ADD COLUMN received_qty INTEGER NOT NULL DEFAULT 0")
+            # 舊資料：已標記 RECEIVED 的視為全數到貨
+            self.conn.execute("UPDATE purchase SET received_qty=qty WHERE status='RECEIVED'")
+            self.conn.commit()
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sku)").fetchall()}
         if "brand" not in cols:
             self.conn.execute("ALTER TABLE sku ADD COLUMN brand TEXT NOT NULL DEFAULT 'Tangle'")
@@ -590,8 +596,33 @@ class Store:
         return {"batch_id": batch_id, "new": new, "dup": dup, "skipped": bad,
                 "ignored": ignored, "sheet": sheet}
 
+    def apply_arrival(self, consolidation_no: str, sku_id: int, qty: int) -> dict:
+        """記錄一筆到貨：現有庫存 +qty、在途 −qty（支援分批；超出採購量照收但標記）。"""
+        row = self.conn.execute(
+            "SELECT * FROM purchase WHERE consolidation_no=? AND sku_id=?",
+            (consolidation_no, sku_id)).fetchone()
+        if row is None:
+            return {"applied": 0, "over": 0, "reason": "找不到對應的採購明細"}
+        remaining = int(row["qty"] or 0) - int(row["received_qty"] or 0)
+        if remaining <= 0:
+            return {"applied": 0, "over": max(0, qty), "reason": "這筆採購已全部到貨"}
+        over = max(0, qty - remaining)
+        new_received = int(row["received_qty"] or 0) + qty
+        status = "RECEIVED" if new_received >= int(row["qty"] or 0) else "ORDERED"
+        ts = now_str()
+        self.conn.execute(
+            "UPDATE purchase SET received_qty=?, status=?, received_at=? WHERE id=?",
+            (new_received, status, ts if status == "RECEIVED" else row["received_at"], row["id"]))
+        note = f"到貨 {consolidation_no}" + (f"（超出採購量 {over} 件）" if over else "")
+        self.conn.execute(
+            "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+            " VALUES(?,?,'PURCHASE_IN',?,0,?,?,?,?)",
+            (ts, sku_id, qty, consolidation_no, row["batch_id"], note, ts))
+        self.conn.commit()
+        return {"applied": qty, "over": over, "reason": None, "status": status}
+
     def receive_purchase(self, consolidation_no: str, sku_id: int | None = None) -> dict:
-        """標記到貨並寫入 PURCHASE_IN 流水（只計一次）。"""
+        """把整張（或單一 SKU）尚未到貨的採購明細全部標記到貨。"""
         sql = "SELECT * FROM purchase WHERE consolidation_no=? AND status='ORDERED'"
         args: list = [consolidation_no]
         if sku_id is not None:
@@ -599,17 +630,74 @@ class Store:
             args.append(sku_id)
         rows = self.conn.execute(sql, args).fetchall()
         total = 0
-        ts = now_str()
+        lines = 0
         for r in rows:
-            self.conn.execute("UPDATE purchase SET status='RECEIVED',received_at=? WHERE id=?",
-                              (ts, r["id"]))
-            self.conn.execute(
-                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
-                " VALUES(?,?,'PURCHASE_IN',?,0,?,NULL,?,?)",
-                (ts, r["sku_id"], r["qty"], consolidation_no, f"採購到貨 {consolidation_no}", ts))
-            total += r["qty"]
+            remaining = int(r["qty"] or 0) - int(r["received_qty"] or 0)
+            if remaining <= 0:
+                continue
+            rep = self.apply_arrival(consolidation_no, r["sku_id"], remaining)
+            total += rep["applied"]
+            lines += 1
+        return {"consolidation_no": consolidation_no, "qty": total, "lines": lines}
+
+    def import_arrivals(self, path: str, allow_unordered: bool = False) -> dict:
+        """匯入到貨表（集運單號, SKU, 數量）→ 現有庫存 +、在途 −。
+
+        規則（不重複計、不編造）：
+        1. 集運單號 + SKU 必須對得上採購單；對不上列為錯誤、不計入（除非勾選「允許無採購單到貨」）。
+        2. 同一筆採購可以分批到貨，累計已到貨數量不會超過採購量（超出部分照收但標記）。
+        3. 對到貨已經收滿的明細再匯入 → 列為重複／不計入。
+        """
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        sku_field = "sku" if "sku" in cols else "name"
+        if "consolidation" not in cols or sku_field not in cols:
+            raise ValueError("到貨表需有「集運單號」與「SKU」欄位。")
+        batch_id = self._new_batch("purchase_in", path, len(sheet["rows"]), note="到貨")
+        ok = dup = 0
+        qty_ok = 0
+        errors: list[dict] = []
+        overs: list[dict] = []
+        for rec in sheet["rows"]:
+            cons = str(rec.get("consolidation") or "").strip()
+            raw_sku = str(rec.get(sku_field) or "").strip()
+            qty = parse_int(rec.get("qty"))
+            item = {"consolidation_no": cons, "raw_sku": raw_sku, "qty": qty}
+            if not cons or not raw_sku or not qty or qty <= 0:
+                errors.append({**item, "reason": "欄位空白或數量不是正整數"})
+                continue
+            sku_id, _st = self.resolve_sku(raw_sku, auto_create=False)
+            if sku_id is None:
+                errors.append({**item, "reason": "SKU 無法對應到系統 SKU"})
+                continue
+            row = self.conn.execute(
+                "SELECT * FROM purchase WHERE consolidation_no=? AND sku_id=?",
+                (cons, sku_id)).fetchone()
+            if row is None:
+                if not allow_unordered:
+                    errors.append({**item, "reason": "集運單號＋SKU 不在採購單中"})
+                    continue
+                ts = now_str()
+                self.conn.execute(
+                    "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                    " VALUES(?,?,'PURCHASE_IN',?,0,?,?,?,?)",
+                    (ts, sku_id, qty, cons, batch_id, f"無採購單到貨 {cons}", ts))
+                self.conn.commit()
+                ok += 1
+                qty_ok += qty
+                continue
+            rep = self.apply_arrival(cons, sku_id, qty)
+            if rep["reason"]:
+                dup += 1
+                continue
+            ok += 1
+            qty_ok += qty
+            if rep["over"]:
+                overs.append({**item, "over": rep["over"]})
         self.conn.commit()
-        return {"consolidation_no": consolidation_no, "qty": total, "lines": len(rows)}
+        self._finish_batch(batch_id, ok, dup, len(errors))
+        return {"batch_id": batch_id, "ok": ok, "qty": qty_ok, "dup": dup,
+                "errors": errors, "overs": overs, "sheet": sheet}
 
     def purchase_rows(self, consolidation_no: str | None = None):
         sql = ("SELECT p.*, s.code, s.name FROM purchase p JOIN sku s ON s.id=p.sku_id")
@@ -749,7 +837,8 @@ class Store:
 
     def _in_transit(self) -> dict[int, int]:
         rows = self.conn.execute(
-            "SELECT sku_id, SUM(qty) q FROM purchase WHERE status='ORDERED' GROUP BY sku_id")
+            "SELECT sku_id, SUM(MAX(qty - received_qty, 0)) q FROM purchase"
+            " WHERE status='ORDERED' GROUP BY sku_id")
         return {r["sku_id"]: int(r["q"] or 0) for r in rows.fetchall()}
 
     def _allocated_and_shipped(self):

@@ -237,9 +237,10 @@ def export_workbook(path: str, store) -> str:
     po = store.purchase_rows()
     _write_sheet(
         wb.create_sheet(), "採購單",
-        ["集運單號", "SKU代碼", "SKU名稱", "數量", "狀態", "建立時間", "到貨時間"],
-        [[r["consolidation_no"], r["code"], r["name"], r["qty"], r["status_text"],
-          r["created_at"], r["received_at"] or ""] for r in po],
+        ["集運單號", "SKU代碼", "SKU名稱", "數量", "已到貨", "未到貨(在途)", "狀態", "建立時間", "到貨時間"],
+        [[r["consolidation_no"], r["code"], r["name"], r["qty"],
+          r.get("received_qty", 0), max(0, r["qty"] - r.get("received_qty", 0)),
+          r["status_text"], r["created_at"], r["received_at"] or ""] for r in po],
     )
 
     st = store.stocktake_history()

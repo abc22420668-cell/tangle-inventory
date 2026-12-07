@@ -14,6 +14,7 @@ LABEL_KIND = {
     "purchase": "採購單（含集運單號）",
     "stocktake": "盤點",
     "shipment": "每日出貨",
+    "arrival": "採購到貨",
     "unknown": "無法判斷",
 }
 
@@ -82,6 +83,16 @@ class ImportPreviewDialog(BaseDialog):
         elif action == "stocktake":
             ttk.Label(opt, text="盤點批次標籤").grid(row=0, column=0, sticky="w", padx=8, pady=4)
             ttk.Entry(opt, textvariable=self.label_var, width=40).grid(row=0, column=1, sticky="w")
+        elif action == "arrival":
+            self.allow_unordered_var = tk.BooleanVar(value=False)
+            ttk.Label(
+                opt, justify="left", wraplength=780,
+                text=("用「集運單號＋SKU」對應採購單：相符 → 現有庫存 +數量、在途 −數量（可分次到貨）。\n"
+                      "對不上採購單的列 → 列為錯誤，不計入庫存（下方可勾選例外）。"),
+            ).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+            ttk.Checkbutton(opt, text="允許沒有採購單的到貨（仍計入現有庫存，會標記為無採購單）",
+                            variable=self.allow_unordered_var).grid(
+                row=1, column=0, columnspan=3, sticky="w", padx=8, pady=2)
         elif action == "shipment":
             ttk.Label(
                 opt, justify="left", wraplength=780,
@@ -90,6 +101,16 @@ class ImportPreviewDialog(BaseDialog):
                       "・訂單號不在已安排訂單、或 SKU 不符 → 列為錯誤，不扣庫存\n"
                       "・數量超過鎖定量 → 照扣，但標記「超出鎖定量」"),
             ).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+            ttk.Separator(opt, orient="horizontal").grid(row=1, column=0, columnspan=3, sticky="ew", pady=6)
+            ttk.Label(opt, text="同一次也匯入「到貨表」（選填）").grid(
+                row=2, column=0, sticky="w", padx=8)
+            self.arrival_var = tk.StringVar(value="")
+            ttk.Entry(opt, textvariable=self.arrival_var, width=48, state="readonly").grid(
+                row=2, column=1, sticky="w", padx=6)
+            ttk.Button(opt, text="選擇檔案…", command=self._pick_arrival).grid(row=2, column=2, padx=4)
+            ttk.Label(opt, foreground="#666",
+                      text="到貨會同時：現有庫存 +數量、在途 −數量").grid(
+                row=3, column=1, columnspan=2, sticky="w", padx=6)
         else:
             ttk.Label(opt, text="採購單會依「集運單號 + SKU」彙總，重複匯入不會重複計入。").grid(
                 row=0, column=0, sticky="w", padx=8, pady=4)
@@ -118,6 +139,14 @@ class ImportPreviewDialog(BaseDialog):
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="開始匯入", command=self._ok).pack(side="right", padx=8)
 
+    def _pick_arrival(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="選擇到貨表（集運單號／SKU／數量）",
+            filetypes=[("Excel 活頁簿", "*.xlsx *.xlsm"), ("所有檔案", "*.*")])
+        if path:
+            self.arrival_var.set(path)
+
     def _ok(self):
         if len(self.sheet["rows"]) == 0:
             messagebox.showwarning("沒有資料", "這個檔案沒有可匯入的資料列。", parent=self)
@@ -126,6 +155,8 @@ class ImportPreviewDialog(BaseDialog):
             "kind": self.kind_var.get(),
             "reset": self.reset_var.get(),
             "label": self.label_var.get().strip(),
+            "arrival_path": self.arrival_var.get().strip() if hasattr(self, "arrival_var") else "",
+            "allow_unordered": bool(getattr(self, "allow_unordered_var", tk.BooleanVar(value=False)).get()),
         }
         self.destroy()
 
@@ -389,12 +420,19 @@ class ShipmentResultDialog(BaseDialog):
         super().__init__(master, "每日出貨匯入結果", "900x600")
         head = ttk.Frame(self, padding=(12, 10))
         head.pack(fill="x")
+        arr = rep.get("arrival") or {}
+        extra = ""
+        if arr:
+            extra = (
+                f"\n同時到貨（現有庫存 +／在途 −）：{arr.get('ok', 0)} 筆／{arr.get('qty', 0)} 件"
+                f"\n到貨錯誤：{len(arr.get('errors', []))} 筆"
+                f"\n超出採購量（仍照收）：{len(arr.get('overs', []))} 筆")
         ttk.Label(
             head, justify="left", font=("", 10, "bold"),
             text=(f"比對相符並已扣庫存：{rep['ok']} 筆／{rep['qty']} 件\n"
                   f"重複（已扣過，未再扣）：{rep['dup']} 筆\n"
                   f"錯誤（未扣庫存）：{len(rep['errors'])} 筆\n"
-                  f"超出鎖定量（仍照扣，已標記）：{len(rep['overs'])} 筆"),
+                  f"超出鎖定量（仍照扣，已標記）：{len(rep['overs'])} 筆" + extra),
         ).pack(anchor="w")
 
         body = ttk.Frame(self)
@@ -415,6 +453,16 @@ class ShipmentResultDialog(BaseDialog):
         for d in rep["duplicates"]:
             tree.insert("", "end", values=("重複（未扣）", d["order_no"], d["raw_sku"],
                                            d["qty"], d["reason"]), tags=("dup",))
+        if arr:
+            for o in arr.get("overs", []):
+                tree.insert("", "end", values=("到貨·超出採購量", o.get("consolidation_no", ""),
+                                               o.get("raw_sku", ""), o.get("qty", ""),
+                                               f"超出採購量 {o.get('over', 0)} 件（已照收）"),
+                            tags=("over",))
+            for e in arr.get("errors", []):
+                tree.insert("", "end", values=("到貨·錯誤（未計入）", e.get("consolidation_no", ""),
+                                               e.get("raw_sku", ""), e.get("qty", ""),
+                                               e.get("reason", "")), tags=("err",))
         for o in rep["overs"]:
             tree.insert("", "end", values=("超出鎖定量", o["order_no"], o["raw_sku"], o["qty"],
                                            f"鎖定 {o['locked']} 件，超出 {o['over']} 件（已照扣）"),

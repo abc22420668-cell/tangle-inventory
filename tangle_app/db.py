@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS purchase (
     consolidation_no TEXT NOT NULL,   -- 集運單號
     sku_id           INTEGER NOT NULL REFERENCES sku(id),
     qty              INTEGER NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'ORDERED',  -- ORDERED / RECEIVED
+    received_qty     INTEGER NOT NULL DEFAULT 0,      -- 已到貨數量（可分批）
+    status           TEXT NOT NULL DEFAULT 'ORDERED',  -- ORDERED / RECEIVED（收滿才轉 RECEIVED）
     unit_note        TEXT,
     created_at       TEXT NOT NULL,
     received_at      TEXT,
