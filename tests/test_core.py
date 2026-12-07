@@ -583,3 +583,53 @@ def test_merge_sku_rejects_same_or_missing(store, tmp_path):
             raise AssertionError("應該要拒絕")
         except ValueError:
             pass
+
+
+# ---------------------------------------------------------------- 手動採購 → 集運單 → 到貨（v1.5.0）
+def _sku_id(store, name):
+    return [r for r in store.overview() if r["name"] == name][0]["id"]
+
+
+def test_manual_purchase_line_is_in_transit(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10]]))
+    sid = _sku_id(store, "金屬-銀")
+    store.add_purchase_line("蝦皮", "PO-1", sid, 5)
+    store.add_purchase_line("蝦皮", "PO-1", sid, 3)      # 同採購單+SKU → 累加
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["in_transit"] == 8
+    assert row["stock"] == 10                            # 在途不進庫存
+    assert len(store.purchase_pending_orders()) == 1     # 一張採購訂單
+    with pytest.raises(ValueError):
+        store.add_purchase_line("蝦皮", "", sid, 1)      # 沒訂單號不行
+
+
+def test_consolidation_and_receive_archives_then_clears(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10]]))
+    sid = _sku_id(store, "金屬-銀")
+    store.add_purchase_line("蝦皮", "PO-1", sid, 5)
+    store.add_purchase_line("淘寶", "PO-2", sid, 3)
+
+    rep = store.assign_consolidation("JY-100", ["PO-1", "PO-2"])
+    assert rep["po_count"] == 2 and rep["lines"] == 2
+    groups = store.consolidation_groups()
+    assert len(groups) == 1 and groups[0]["consolidation_no"] == "JY-100"
+    assert groups[0]["qty"] == 8 and groups[0]["po_count"] == 2
+    assert store.purchase_pending_orders() == []          # 都已分配
+
+    got = store.receive_consolidation("JY-100")
+    assert got["qty"] == 8 and got["lines"] == 2
+    row = [r for r in store.overview() if r["name"] == "金屬-銀"][0]
+    assert row["stock"] == 18 and row["in_transit"] == 0
+    assert store.consolidation_groups() == []             # 到貨後在途清空
+
+    arch = store.purchase_archive_rows()
+    assert len(arch) == 2
+    assert {a["po_no"] for a in arch} == {"PO-1", "PO-2"}
+    assert {a["platform"] for a in arch} == {"蝦皮", "淘寶"}
+    assert all(a["consolidation_no"] == "JY-100" and a["sku_name"] == "金屬-銀" for a in arch)
+    assert sum(a["qty"] for a in arch) == 8
+
+    with pytest.raises(ValueError):
+        store.receive_consolidation("JY-100")             # 已清空，不能重複到貨

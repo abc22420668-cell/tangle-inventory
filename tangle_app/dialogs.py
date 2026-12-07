@@ -744,3 +744,162 @@ class MergeSkuDialog(BaseDialog):
             messagebox.showerror("合併失敗", str(exc), parent=self)
             return
         self.destroy()
+
+
+class PurchaseEntryDialog(BaseDialog):
+    """新增採購單（手動）：採購平臺 + 採購訂單號 + 多筆 SKU／數量。"""
+
+    PLATFORMS = ["蝦皮", "淘寶", "1688", "拼多多", "官網", "其他"]
+
+    def __init__(self, master, store):
+        from .ui import DataTable
+        super().__init__(master, "新增採購單（手動輸入）", "820x600")
+        self.store = store
+        self.lines: list[tuple[int, int]] = []
+        rows = store.overview()
+        self.sku_map = {f"{r['code']}　{r['name']}": r for r in rows}
+        sku_values = list(self.sku_map.keys())
+
+        head = ttk.Frame(self, padding=(14, 12))
+        head.pack(fill="x")
+        ttk.Label(head, text="新增採購單", font=("", 13, "bold")).grid(row=0, column=0, columnspan=6, sticky="w")
+        ttk.Label(head, text="採購平臺").grid(row=1, column=0, sticky="w", pady=(8, 2))
+        self.platform_var = tk.StringVar(value="蝦皮")
+        ttk.Combobox(head, textvariable=self.platform_var, values=self.PLATFORMS,
+                     width=14).grid(row=2, column=0, sticky="w")
+        ttk.Label(head, text="採購訂單號").grid(row=1, column=1, sticky="w", padx=(12, 0))
+        self.po_var = tk.StringVar()
+        ttk.Entry(head, textvariable=self.po_var, width=26).grid(row=2, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(head, text="有了採購訂單號，就列為「在途」",
+                  foreground="#666").grid(row=2, column=2, columnspan=3, sticky="w", padx=10)
+
+        add = ttk.Frame(self, padding=(14, 4))
+        add.pack(fill="x")
+        ttk.Label(add, text="採購 SKU").grid(row=0, column=0, sticky="w")
+        self.sku_var = tk.StringVar()
+        self.sku_cb = ttk.Combobox(add, textvariable=self.sku_var, values=sku_values, width=46)
+        self.sku_cb.grid(row=1, column=0, sticky="w")
+        ttk.Label(add, text="數量").grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self.qty_var = tk.StringVar(value="1")
+        ttk.Entry(add, textvariable=self.qty_var, width=8).grid(row=1, column=1, padx=(12, 0))
+        ttk.Button(add, text="加入明細", command=self._add_line).grid(row=1, column=2, padx=10)
+
+        cols = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 320, "w"),
+                ("qty", "數量", 80, "center")]
+        self.table = DataTable(self, cols, height=10)
+        self.table.pack(fill="both", expand=True, padx=14, pady=8)
+
+        bar = ttk.Frame(self, padding=(14, 8))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="刪除所選", command=self._del_line).pack(side="left")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存採購單", command=self._save).pack(side="right", padx=8)
+        self.hint = tk.StringVar(value="尚無明細")
+        ttk.Label(bar, textvariable=self.hint).pack(side="left", padx=12)
+
+    def _refresh(self):
+        out = []
+        for i, (sku_id, qty) in enumerate(self.lines):
+            r = self.store.conn.execute("SELECT code,name FROM sku WHERE id=?", (sku_id,)).fetchone()
+            out.append({"iid": str(i), "code": r["code"], "name": r["name"], "qty": qty})
+        self.table.set_rows(out)
+        self.hint.set(f"共 {len(self.lines)} 筆｜{sum(q for _, q in self.lines)} 件")
+
+    def _add_line(self):
+        row = self.sku_map.get(self.sku_var.get())
+        if row is None:
+            messagebox.showinfo("新增採購單", "請先選擇 SKU（可直接輸入關鍵字）。", parent=self)
+            return
+        try:
+            qty = int(str(self.qty_var.get()).strip())
+        except ValueError:
+            messagebox.showinfo("新增採購單", "數量請填整數。", parent=self)
+            return
+        if qty <= 0:
+            messagebox.showinfo("新增採購單", "數量大於 0。", parent=self)
+            return
+        self.lines.append((row["id"], qty))
+        self.qty_var.set("1")
+        self._refresh()
+
+    def _del_line(self):
+        row = self.table.selected()
+        if not row:
+            return
+        self.lines.pop(int(row["iid"]))
+        self._refresh()
+
+    def _save(self):
+        po = self.po_var.get().strip()
+        if not po:
+            messagebox.showinfo("新增採購單", "請填採購訂單號。", parent=self)
+            return
+        if not self.lines:
+            messagebox.showinfo("新增採購單", "請至少加入一筆 SKU 明細。", parent=self)
+            return
+        n = 0
+        for sku_id, qty in self.lines:
+            self.store.add_purchase_line(self.platform_var.get(), po, sku_id, qty)
+            n += 1
+        self.result = {"platform": self.platform_var.get(), "po_no": po,
+                       "lines": n, "qty": sum(q for _, q in self.lines)}
+        self.destroy()
+
+
+class ConsolidationDialog(BaseDialog):
+    """在途：輸入集運單號，勾選屬於這張集運單的採購訂單。"""
+
+    def __init__(self, master, store):
+        from .ui import DataTable
+        super().__init__(master, "在途｜設定集運單號", "880x620")
+        self.store = store
+        head = ttk.Frame(self, padding=(14, 12))
+        head.pack(fill="x")
+        ttk.Label(head, text="輸入集運單號，並把屬於它的採購訂單選進來",
+                  font=("", 13, "bold")).pack(anchor="w")
+        self.orders = store.purchase_pending_orders()
+
+        row = ttk.Frame(self, padding=(14, 4))
+        row.pack(fill="x")
+        ttk.Label(row, text="集運單號", font=("", 10, "bold")).pack(side="left")
+        self.cons_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.cons_var, width=34).pack(side="left", padx=8)
+        ttk.Label(row, text="（可按住 Ctrl／Shift 一次選多張採購訂單）",
+                  foreground="#666").pack(side="left")
+
+        cols = [("po_no", "採購訂單號", 200, "w"), ("platform", "採購平臺", 110, "center"),
+                ("lines", "SKU 種數", 90, "center"), ("qty", "件數", 80, "center"),
+                ("created_at", "建立時間", 150, "center")]
+        self.table = DataTable(self, cols, height=14)
+        self.table.pack(fill="both", expand=True, padx=14, pady=8)
+        self.table.tree.configure(selectmode="extended")
+        self.table.set_rows([{
+            "iid": o["po_no"], "po_no": o["po_no"], "platform": o["platform"],
+            "lines": o["lines"], "qty": o["qty"], "created_at": o["created_at"],
+        } for o in self.orders])
+
+        self.total = tk.StringVar()
+        self.total.set(f"目前在途、尚未分配集運單：{len(self.orders)} 張採購訂單"
+                       f"／{sum(o['qty'] for o in self.orders)} 件")
+        bar = ttk.Frame(self, padding=(14, 8))
+        bar.pack(fill="x", side="bottom")
+        ttk.Label(bar, textvariable=self.total).pack(side="left")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="確定", command=self._ok).pack(side="right", padx=8)
+
+    def _ok(self):
+        sel = list(self.table.tree.selection())
+        if not self.cons_var.get().strip():
+            messagebox.showinfo("集運單號", "請先輸入集運單號。", parent=self)
+            return
+        if not sel:
+            messagebox.showinfo("集運單號", "請至少選一張採購訂單。", parent=self)
+            return
+        rep = self.store.assign_consolidation(self.cons_var.get(), sel)
+        self.result = rep
+        messagebox.showinfo(
+            "已建立集運單",
+            f"集運單號 {rep['consolidation_no']}\n"
+            f"已包含 {rep['po_count']} 張採購訂單、{rep['lines']} 筆明細。\n\n"
+            "回到採購頁點「到貨」，這張集運單的數量就會加進現有庫存。", parent=self)
+        self.destroy()

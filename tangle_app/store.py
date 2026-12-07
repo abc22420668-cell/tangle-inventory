@@ -78,6 +78,50 @@ class Store:
             # 舊資料：已標記 RECEIVED 的視為全數到貨
             self.conn.execute("UPDATE purchase SET received_qty=qty WHERE status='RECEIVED'")
             self.conn.commit()
+        pcols2 = {r["name"] for r in self.conn.execute("PRAGMA table_info(purchase)").fetchall()}
+        if pcols2:
+            if "platform" not in pcols2:
+                self.conn.execute("ALTER TABLE purchase ADD COLUMN platform TEXT")
+            if "po_no" not in pcols2:
+                self.conn.execute("ALTER TABLE purchase ADD COLUMN po_no TEXT")
+            # 舊資料沒有採購訂單號 → 先沿用集運單號，避免畫面空白
+            self.conn.execute("UPDATE purchase SET po_no=consolidation_no"
+                              " WHERE (po_no IS NULL OR TRIM(po_no)='')"
+                              "   AND consolidation_no IS NOT NULL AND TRIM(consolidation_no)<>''")
+            self.conn.commit()
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_po ON purchase(po_no)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_cons ON purchase(consolidation_no)")
+            self.conn.commit()
+            # 舊表 consolidation_no 是 NOT NULL 且有 UNIQUE(consolidation_no, sku_id)
+            # → 重建表格，讓「還沒有集運單號」的在途採購可以存在
+            info = {r["name"]: r for r in self.conn.execute("PRAGMA table_info(purchase)").fetchall()}
+            if info.get("consolidation_no") is not None and info["consolidation_no"]["notnull"]:
+                self.conn.executescript("""
+                    CREATE TABLE purchase_new (
+                        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                        consolidation_no TEXT,
+                        platform         TEXT,
+                        po_no            TEXT,
+                        sku_id           INTEGER NOT NULL REFERENCES sku(id),
+                        qty              INTEGER NOT NULL,
+                        received_qty     INTEGER NOT NULL DEFAULT 0,
+                        status           TEXT NOT NULL DEFAULT 'ORDERED',
+                        unit_note        TEXT,
+                        created_at       TEXT NOT NULL,
+                        received_at      TEXT,
+                        batch_id         INTEGER REFERENCES batch(id)
+                    );
+                    INSERT INTO purchase_new (id,consolidation_no,platform,po_no,sku_id,qty,
+                        received_qty,status,unit_note,created_at,received_at,batch_id)
+                      SELECT id,consolidation_no,platform,po_no,sku_id,qty,
+                        received_qty,status,unit_note,created_at,received_at,batch_id
+                      FROM purchase;
+                    DROP TABLE purchase;
+                    ALTER TABLE purchase_new RENAME TO purchase;
+                    CREATE INDEX IF NOT EXISTS idx_purchase_po ON purchase(po_no);
+                    CREATE INDEX IF NOT EXISTS idx_purchase_cons ON purchase(consolidation_no);
+                """)
+                self.conn.commit()
         ocols = {r["name"] for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
         if ocols and "placed_at" not in ocols:
             self.conn.execute("ALTER TABLE orders ADD COLUMN placed_at TEXT")
@@ -778,6 +822,117 @@ class Store:
         self.conn.commit()
         return {"consolidation_no": consolidation_no, "items": len(items)}
 
+    # ---- 手動採購單（v1.5.0）------------------------------------------------
+    def add_purchase_line(self, platform: str, po_no: str, sku_id: int, qty: int,
+                          note: str = "") -> dict:
+        """新增一筆採購明細（還沒有集運單號＝在途）。同一採購單＋SKU 會累加。"""
+        po_no = str(po_no or "").strip()
+        platform = str(platform or "").strip()
+        if not po_no:
+            raise ValueError("採購訂單號不可空白。")
+        qty = int(qty)
+        if qty <= 0:
+            raise ValueError("採購數量要大於 0。")
+        row = self.conn.execute(
+            "SELECT id FROM purchase WHERE po_no=? AND sku_id=? AND status='ORDERED'"
+            " AND (consolidation_no IS NULL OR TRIM(consolidation_no)='')",
+            (po_no, sku_id)).fetchone()
+        if row:
+            self.conn.execute("UPDATE purchase SET qty=qty+?, platform=COALESCE(NULLIF(?,''),platform)"
+                              " WHERE id=?", (qty, platform, row["id"]))
+            pid = row["id"]
+        else:
+            cur = self.conn.execute(
+                "INSERT INTO purchase(consolidation_no,platform,po_no,sku_id,qty,status,unit_note,"
+                "created_at,received_qty) VALUES(NULL,?,?,?,?,'ORDERED',?,?,0)",
+                (platform, po_no, sku_id, qty, note, now_str()))
+            pid = cur.lastrowid
+        self.conn.commit()
+        return {"id": pid, "po_no": po_no, "sku_id": sku_id, "qty": qty}
+
+    def purchase_pending(self):
+        """在途、還沒分配集運單號的採購明細（給「在途」彈窗用）。"""
+        rows = self.conn.execute(
+            "SELECT p.*, s.code, s.name FROM purchase p JOIN sku s ON s.id=p.sku_id"
+            " WHERE p.status='ORDERED'"
+            "   AND (p.consolidation_no IS NULL OR TRIM(p.consolidation_no)='')"
+            " ORDER BY p.po_no, s.code").fetchall()
+        return [dict(r) for r in rows]
+
+    def purchase_open_lines(self, consolidation_no: str | None = None):
+        """所有在途（未到貨）的採購明細；可依集運單號過濾。"""
+        sql = ("SELECT p.*, s.code, s.name FROM purchase p JOIN sku s ON s.id=p.sku_id"
+               " WHERE p.status='ORDERED'")
+        args: list = []
+        if consolidation_no:
+            sql += " AND p.consolidation_no=?"
+            args.append(consolidation_no)
+        sql += " ORDER BY COALESCE(p.consolidation_no,'~'), p.po_no, s.code"
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def purchase_pending_orders(self):
+        """未分配集運單的採購訂單（依採購訂單號彙總，給彈窗勾選）。"""
+        rows = self.conn.execute(
+            "SELECT p.po_no, COALESCE(NULLIF(GROUP_CONCAT(DISTINCT p.platform),''),'—') platform,"
+            " COUNT(*) lines, SUM(p.qty) qty, MIN(p.created_at) created_at"
+            " FROM purchase p WHERE p.status='ORDERED'"
+            "   AND (p.consolidation_no IS NULL OR TRIM(p.consolidation_no)='')"
+            " GROUP BY p.po_no ORDER BY p.po_no").fetchall()
+        return [dict(r) for r in rows]
+
+    def assign_consolidation(self, consolidation_no: str, po_nos: list[str]) -> dict:
+        """把選取的採購訂單掛到同一個集運單號底下（之後才能按「到貨」）。"""
+        cons = str(consolidation_no or "").strip()
+        if not cons:
+            raise ValueError("集運單號不可空白。")
+        po_nos = [str(p).strip() for p in po_nos if str(p).strip()]
+        if not po_nos:
+            raise ValueError("請至少選一張採購訂單。")
+        total = 0
+        for po in po_nos:
+            cur = self.conn.execute(
+                "UPDATE purchase SET consolidation_no=? WHERE po_no=? AND status='ORDERED'"
+                " AND (consolidation_no IS NULL OR TRIM(consolidation_no)='')", (cons, po))
+            total += cur.rowcount
+        self.conn.commit()
+        return {"consolidation_no": cons, "po_count": len(po_nos), "lines": total}
+
+    def receive_consolidation(self, consolidation_no: str) -> dict:
+        """到貨：+現有庫存 → 歸檔這張集運單 → 清空它在途資料。"""
+        cons = str(consolidation_no or "").strip()
+        if not cons:
+            raise ValueError("集運單號不可空白。")
+        rows = self.conn.execute(
+            "SELECT p.*, s.code, s.name FROM purchase p JOIN sku s ON s.id=p.sku_id"
+            " WHERE p.consolidation_no=? AND p.status='ORDERED'", (cons,)).fetchall()
+        if not rows:
+            raise ValueError("這張集運單沒有在途的採購明細（可能已經到貨）。")
+        ts = now_str()
+        qty_total = 0
+        for r in rows:
+            pending = int(r["qty"] or 0) - int(r["received_qty"] or 0)
+            if pending <= 0:
+                continue
+            self.conn.execute(
+                "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                " VALUES(?,?,'PURCHASE_IN',?,0,?,?,?,?)",
+                (ts, r["sku_id"], pending, cons, r["batch_id"],
+                 f"到貨 {cons}｜{r['po_no'] or ''}", ts))
+            self.conn.execute(
+                "INSERT INTO purchase_archive(platform,po_no,consolidation_no,sku_code,sku_name,"
+                "qty,received_at,archived_at) VALUES(?,?,?,?,?,?,?,?)",
+                (r["platform"] or "", r["po_no"] or "", cons, r["code"], r["name"],
+                 pending, ts, ts))
+            qty_total += pending
+        self.conn.execute("DELETE FROM purchase WHERE consolidation_no=? AND status='ORDERED'", (cons,))
+        self.conn.commit()
+        return {"consolidation_no": cons, "lines": len(rows), "qty": qty_total, "at": ts}
+
+    def purchase_archive_rows(self, limit: int = 500):
+        rows = self.conn.execute(
+            "SELECT * FROM purchase_archive ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
     def import_purchase(self, path: str, status: str = "ORDERED") -> dict:
         sheet = read_sheet(path)
         cols = sheet["columns"]
@@ -934,9 +1089,11 @@ class Store:
     def consolidation_groups(self):
         rows = self.conn.execute(
             "SELECT consolidation_no, COUNT(*) lines, SUM(qty) qty,"
+            " COUNT(DISTINCT po_no) po_count, COUNT(DISTINCT sku_id) sku_count,"
             " SUM(CASE WHEN status='RECEIVED' THEN 1 ELSE 0 END) received_lines,"
-            " MIN(created_at) created_at FROM purchase GROUP BY consolidation_no"
-            " ORDER BY consolidation_no DESC").fetchall()
+            " MIN(created_at) created_at FROM purchase"
+            " WHERE consolidation_no IS NOT NULL AND TRIM(consolidation_no)<>''"
+            " GROUP BY consolidation_no ORDER BY consolidation_no DESC").fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ 盤點

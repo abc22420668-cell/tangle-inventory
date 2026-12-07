@@ -42,6 +42,20 @@ CREATE TABLE IF NOT EXISTS alias (
 );
 CREATE INDEX IF NOT EXISTS idx_alias_norm ON alias(norm_raw);
 
+CREATE TABLE IF NOT EXISTS purchase_archive (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform         TEXT,
+    po_no            TEXT,
+    consolidation_no TEXT,
+    sku_code         TEXT,
+    sku_name         TEXT,
+    qty              INTEGER NOT NULL,
+    received_at      TEXT,
+    archived_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_parch_po ON purchase_archive(po_no);
+CREATE INDEX IF NOT EXISTS idx_parch_cons ON purchase_archive(consolidation_no);
+
 CREATE TABLE IF NOT EXISTS merge_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     src_code    TEXT, src_name TEXT, src_id INTEGER,
@@ -115,16 +129,17 @@ CREATE INDEX IF NOT EXISTS idx_shipment_sku ON shipment(sku_id);
 
 CREATE TABLE IF NOT EXISTS purchase (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    consolidation_no TEXT NOT NULL,   -- 集運單號
+    consolidation_no TEXT,             -- 集運單號（尚未到集運倉時為 NULL＝在途）
+    platform         TEXT,             -- 採購平臺
+    po_no            TEXT,             -- 採購訂單號
     sku_id           INTEGER NOT NULL REFERENCES sku(id),
     qty              INTEGER NOT NULL,
-    received_qty     INTEGER NOT NULL DEFAULT 0,      -- 已到貨數量（可分批）
-    status           TEXT NOT NULL DEFAULT 'ORDERED',  -- ORDERED / RECEIVED（收滿才轉 RECEIVED）
+    received_qty     INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'ORDERED',
     unit_note        TEXT,
     created_at       TEXT NOT NULL,
     received_at      TEXT,
-    batch_id         INTEGER REFERENCES batch(id),
-    UNIQUE(consolidation_no, sku_id)
+    batch_id         INTEGER REFERENCES batch(id)
 );
 
 CREATE TABLE IF NOT EXISTS app_meta (

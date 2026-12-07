@@ -137,7 +137,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.4.0")
+        self.title("Tangle 庫存／採購管理系統 v1.5.0")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -175,10 +175,10 @@ class MainWindow(tk.Tk):
         imp.add_command(label="匯入已安排訂單…", command=lambda: self.act_import_orders("ALLOCATED"))
         imp.add_command(label="匯入未安排訂單（含預購判斷）…", command=self.act_import_unallocated)
         imp.add_command(label="匯入預購訂單…", command=lambda: self.act_import_orders("PREORDER"))
-        imp.add_command(label="匯入採購單（集運單號）…", command=lambda: self.act_import("purchase"))
         imp.add_command(label="匯入盤點…", command=lambda: self.act_import("stocktake"))
         imp.add_command(label="匯入每日出貨表…", command=lambda: self.act_import("shipment"))
-        imp.add_command(label="匯入到貨表（採購到貨）…", command=lambda: self.act_import("arrival"))
+        imp.add_command(label="新增採購單（手動）…", command=self.act_new_purchase)
+        imp.add_command(label="在途（設定集運單號）…", command=self.act_in_transit)
         m.add_cascade(label="匯入", menu=imp)
         setting_menu = tk.Menu(m, tearoff=0)
         setting_menu.add_command(label="雲端同步設定（GitHub）…", command=self.act_cloud_settings)
@@ -200,10 +200,10 @@ class MainWindow(tk.Tk):
             ("② 匯入已安排訂單", lambda: self.act_import_orders("ALLOCATED")),
             ("③ 匯入未安排訂單", self.act_import_unallocated),
             ("④ 匯入預購訂單", lambda: self.act_import_orders("PREORDER")),
-            ("⑤ 建立／匯入採購單", lambda: self.act_import("purchase")),
+            ("⑤ 新增採購單", self.act_new_purchase),
             ("⑥ 盤點", lambda: self.act_import("stocktake")),
             ("⑦ 匯入每日出貨表", lambda: self.act_import("shipment")),
-            ("⑧ 匯入到貨表", lambda: self.act_import("arrival")),
+            ("⑧ 到貨（集運單）", self.act_receive),
         ]
         for text, cmd in btns:
             b = ttk.Button(bar, text=text, command=cmd)
@@ -494,57 +494,75 @@ class MainWindow(tk.Tk):
     def _build_purchase_tab(self):
         top = ttk.Frame(self.tab_purchase, padding=(6, 6))
         top.pack(fill="x")
-        ttk.Button(top, text="新增採購單", command=self.act_new_purchase).pack(side="left")
-        ttk.Button(top, text="標記所選集運單到貨", command=self.act_receive).pack(side="left", padx=6)
-        ttk.Button(top, text="匯出所選採購單", command=self.act_export_purchase).pack(side="left", padx=6)
-        ttk.Button(top, text="匯入採購 Excel", command=lambda: self.act_import("purchase")).pack(side="left")
+        ttk.Button(top, text="＋ 新增採購單", command=self.act_new_purchase).pack(side="left")
+        ttk.Button(top, text="在途（設定集運單號）…", command=self.act_in_transit).pack(side="left", padx=6)
+        ttk.Button(top, text="到貨", command=self.act_receive).pack(side="left", padx=6)
+        ttk.Button(top, text="顯示全部在途明細", command=self._show_all_pending).pack(side="left", padx=6)
+        ttk.Button(top, text="到貨歸檔查詢", command=self.act_purchase_archive).pack(side="left", padx=6)
         self.purchase_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.purchase_summary, font=f(True)).pack(side="right", padx=8)
 
         paned = ttk.PanedWindow(self.tab_purchase, orient="vertical")
         paned.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         up = ttk.Frame(paned)
-        cols = [("consolidation_no", "集運單號", 180, "w"), ("lines", "SKU 種數", 90, "center"),
-                ("qty", "總數量", 90, "center"), ("received_lines", "已到貨行", 90, "center"),
+        cols = [("consolidation_no", "集運單號", 190, "w"), ("po_count", "採購訂單數", 100, "center"),
+                ("sku_count", "SKU 種數", 90, "center"), ("qty", "總件數", 90, "center"),
                 ("created_at", "建立時間", 150, "center")]
-        self.purchase_table = DataTable(up, cols, height=10, on_select=self._on_cons_select)
+        self.purchase_table = DataTable(up, cols, height=8, on_select=self._on_cons_select)
         self.purchase_table.pack(fill="both", expand=True)
         paned.add(up, weight=1)
         down = ttk.Frame(paned)
-        cols2 = [("code", "代碼", 80, "center"), ("name", "SKU 名稱", 320, "w"),
-                 ("qty", "採購數量", 90, "center"), ("received_qty", "已到貨", 80, "center"),
-                 ("in_transit", "在途", 70, "center"),
-                 ("status_text", "狀態", 120, "center"),
-                 ("created_at", "建立時間", 150, "center"), ("received_at", "到貨時間", 150, "center")]
-        self.purchase_items = DataTable(down, cols2, height=10)
+        cols2 = [("platform", "採購平臺", 90, "center"), ("po_no", "採購訂單號", 160, "w"),
+                 ("consolidation_no", "集運單號", 160, "w"),
+                 ("code", "代碼", 70, "center"), ("name", "SKU 名稱", 260, "w"),
+                 ("qty", "採購數量", 80, "center"), ("status_text", "狀態", 100, "center")]
+        self.purchase_items = DataTable(down, cols2, height=12)
         self.purchase_items.pack(fill="both", expand=True)
-        paned.add(down, weight=1)
+        paned.add(down, weight=2)
 
     def _on_cons_select(self, row):
         if not row:
             return
-        items = self.store.purchase_rows(row["consolidation_no"])
-        self.purchase_items.set_rows([{
-            "iid": str(r["id"]), "code": r["code"], "name": r["name"], "qty": r["qty"],
-            "received_qty": r.get("received_qty", 0),
-            "in_transit": max(0, r["qty"] - r.get("received_qty", 0)),
-            "status_text": r["status_text"], "created_at": r["created_at"],
-            "received_at": r["received_at"] or "",
-            "tags": ("need",) if r["status"] == "ORDERED" and r.get("received_qty") else (),
-        } for r in items])
+        self._fill_purchase_items(row["consolidation_no"])
+
+    def _fill_purchase_items(self, consolidation_no=None):
+        rows = self.store.purchase_open_lines(consolidation_no)
+        out = []
+        for r in rows:
+            out.append({
+                "iid": str(r["id"]), "platform": r.get("platform") or "—",
+                "po_no": r.get("po_no") or "", "consolidation_no": r.get("consolidation_no") or "（未分配）",
+                "code": r["code"], "name": r["name"], "qty": r["qty"],
+                "status_text": "在途" if not (r.get("consolidation_no") or "").strip()
+                               else "已分配集運單",
+                "tags": ("need",) if not (r.get("consolidation_no") or "").strip() else (),
+            })
+        self.purchase_items.set_rows(out)
+
+    def _show_all_pending(self):
+        self.purchase_table.tree.selection_remove(*self.purchase_table.tree.selection())
+        self._fill_purchase_items(None)
+        self.status_var.set("顯示全部在途明細（含尚未分配集運單的採購單）")
 
     def refresh_purchase(self):
         groups = self.store.consolidation_groups()
         self.purchase_table.set_rows([{
             "iid": g["consolidation_no"], "consolidation_no": g["consolidation_no"],
-            "lines": g["lines"], "qty": g["qty"], "received_lines": g["received_lines"],
-            "created_at": g["created_at"],
+            "po_count": g.get("po_count", 0), "sku_count": g.get("sku_count", 0),
+            "qty": g["qty"], "created_at": g["created_at"],
         } for g in groups])
-        self.purchase_summary.set(f"採購單 {len(groups)} 張／合計 {sum(g['qty'] for g in groups)} 件")
+        pending = self.store.purchase_open_lines(None)
+        unassigned = [r for r in pending if not (r.get("consolidation_no") or "").strip()]
+        self.purchase_summary.set(
+            f"集運單 {len(groups)} 張｜在途明細 {len(pending)} 筆／{sum(r['qty'] for r in pending)} 件"
+            f"（其中 {len(unassigned)} 筆／{sum(r['qty'] for r in unassigned)} 件尚未分配集運單）")
         if groups:
             first = groups[0]["consolidation_no"]
             if self.purchase_table.tree.exists(first):
                 self.purchase_table.tree.selection_set(first)
+                self._fill_purchase_items(first)
+        else:
+            self._fill_purchase_items(None)
 
     # ------------------------------------------------------------ 盤點
     def _build_stocktake_tab(self):
@@ -877,16 +895,78 @@ class MainWindow(tk.Tk):
 
     @write_action
     def act_new_purchase(self):
-        res = PurchaseDialog(self, self.store).show()
+        from .dialogs import PurchaseEntryDialog
+        res = PurchaseEntryDialog(self, self.store).show()
         if not res:
             return
-        self.store.add_purchase(res["consolidation_no"], res["items"])
-        if res["receive"]:
-            got = self.store.receive_purchase(res["consolidation_no"])
-            messagebox.showinfo("採購單建立", f"集運單號 {res['consolidation_no']} 已建立並標記到貨，"
-                                            f"入庫 {got['qty']} 件。")
         self._mutated()
         self.nb.select(self.tab_purchase)
+        messagebox.showinfo(
+            "已新增採購單",
+            f"採購平臺：{res['platform']}\n採購訂單號：{res['po_no']}\n"
+            f"{res['lines']} 筆 SKU／{res['qty']} 件\n\n"
+            "已列為「在途」。等集運單號到了，按「在途（設定集運單號）」把採購訂單選進同一張集運單。")
+
+    def act_in_transit(self):
+        from .dialogs import ConsolidationDialog
+        rep = ConsolidationDialog(self, self.store).show()
+        if not rep:
+            return
+        self._mutated()
+        self.status_var.set(
+            f"集運單 {rep['consolidation_no']} 已包含 {rep['po_count']} 張採購訂單")
+
+    def act_receive(self):
+        row = self.purchase_table.selected()
+        if not row:
+            messagebox.showinfo("請選擇", "請先在上方選一張集運單（或先按「在途」建立集運單號）。")
+            return
+        cons = row["consolidation_no"]
+        qty = row["qty"]
+        if not messagebox.askyesno(
+                "確認到貨",
+                f"集運單 {cons}：{qty} 件\n\n"
+                "按下「是」之後：\n"
+                "• 數量會加進現有庫存\n"
+                "• 這張集運單的明細會先歸檔（採購平臺／訂單號／SKU／數量），再從在途清空\n\n"
+                "要繼續嗎？"):
+            return
+        try:
+            got = self.store.receive_consolidation(cons)
+        except Exception as exc:
+            messagebox.showerror("到貨失敗", str(exc))
+            return
+        self._mutated()
+        messagebox.showinfo(
+            "已到貨",
+            f"集運單 {cons}：{got['lines']} 筆明細／{got['qty']} 件已加進現有庫存。\n\n"
+            "在途清單已清空這張集運單，明細已歸檔（選單：到貨歸檔查詢）。")
+
+    def act_purchase_archive(self):
+        rows = self.store.purchase_archive_rows(2000)
+        win = tk.Toplevel(self)
+        win.title("採購到貨歸檔（歷史查詢）")
+        win.geometry("960x560")
+        win.transient(self)
+        top = ttk.Frame(win, padding=(10, 8))
+        top.pack(fill="x")
+        ttk.Label(top, text=f"共 {len(rows)} 筆到貨明細（由「到貨」按鈕自動歸檔）",
+                  font=f(True)).pack(side="left")
+        cols = [("archived_at", "歸檔時間", 150, "center"),
+                ("consolidation_no", "集運單號", 150, "w"),
+                ("platform", "採購平臺", 90, "center"),
+                ("po_no", "採購訂單號", 150, "w"),
+                ("sku_code", "SKU 代碼", 80, "center"),
+                ("sku_name", "SKU 名稱", 240, "w"),
+                ("qty", "數量", 70, "center")]
+        table = DataTable(win, cols, height=20)
+        table.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        table.set_rows([{
+            "iid": str(r["id"]), "archived_at": r["archived_at"],
+            "consolidation_no": r["consolidation_no"] or "", "platform": r["platform"] or "—",
+            "po_no": r["po_no"] or "", "sku_code": r["sku_code"] or "",
+            "sku_name": r["sku_name"] or "", "qty": r["qty"],
+        } for r in rows])
 
     @write_action
     def act_purchase_from_suggest(self):
@@ -894,27 +974,12 @@ class MainWindow(tk.Tk):
         if not preset:
             messagebox.showinfo("沒有需求", "目前沒有建議採購的 SKU。")
             return
-        res = PurchaseDialog(self, self.store, preset=preset).show()
+        from .dialogs import PurchaseEntryDialog
+        res = PurchaseEntryDialog(self, self.store).show()
         if not res:
             return
-        self.store.add_purchase(res["consolidation_no"], res["items"])
-        if res["receive"]:
-            self.store.receive_purchase(res["consolidation_no"])
         self._mutated()
         self.nb.select(self.tab_purchase)
-
-    @write_action
-    def act_receive(self):
-        row = self.purchase_table.selected()
-        if not row:
-            messagebox.showinfo("請選擇", "請先在採購單列表選擇一張採購單。")
-            return
-        cons = row["consolidation_no"]
-        if not messagebox.askyesno("確認到貨", f"將集運單號 {cons} 尚未到貨的明細標記為已到貨並寫入庫存？"):
-            return
-        got = self.store.receive_purchase(cons)
-        self._mutated()
-        messagebox.showinfo("已到貨", f"{cons}：{got['lines']} 個 SKU 已入庫，合計 {got['qty']} 件。")
 
     def act_export_purchase(self):
         row = self.purchase_table.selected()
@@ -1320,7 +1385,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.4.0\n\n"
+            "Tangle 庫存／採購管理系統 v1.5.0\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")
