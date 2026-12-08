@@ -1009,6 +1009,9 @@ class UpdateDialog(BaseDialog):
             self.on_done()
         root = self.winfo_toplevel()
         root.destroy()
+        # 一定要「立即」結束行程：只要還有背景執行緒，Python 會拖著行程不放，
+        # 執行檔就會被鎖住 → 更新腳本無法覆蓋檔案。
+        os._exit(0)
 
     def _failed(self, msg: str):
         self._busy = False

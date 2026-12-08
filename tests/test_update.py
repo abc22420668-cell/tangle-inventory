@@ -112,7 +112,8 @@ def test_apply_script_waits_for_pid_and_keeps_cloud_json(tmp_path):
     assert "tasklist /FI \"PID eq %PID%\"" in body            # 會等程式結束
     assert "robocopy" in body and "/XF cloud.json" in body      # 不覆蓋各機設定
     assert f'set "EXE={os.path.join(target, "TangleInventory.exe")}"' in body
-    assert 'start "" "%EXE%"' in body
+    assert 'start "" "%EXE%"' in body                      # 更新後自動重開
+    assert "正在更新程式檔案" in body and "pause" in body    # 失敗時會停住讓人看訊息
     assert script.endswith(".cmd")
     os.remove(script)
 

@@ -1448,12 +1448,23 @@ class MainWindow(tk.Tk):
             self.cloud.close()
         except Exception:
             pass
+        try:
+            self.store.close()
+        except Exception:
+            pass
         self.destroy()
+        # 保險：確保行程立刻結束（背景執行緒不會拖住行程、鎖住 exe）
+        os._exit(0)
 
     def act_check_update(self, silent: bool = False):
         """檢查 GitHub Releases 是否有新版本；silent=True 時只在有新版本時提示。"""
         import threading
         from . import update as upd
+        try:                                  # 順手清掉舊的下載／更新暫存
+            upd.cleanup_downloads()
+            upd.cleanup_scripts(keep_pid=os.getpid())
+        except Exception:                     # noqa: BLE001
+            pass
 
         def work():
             try:

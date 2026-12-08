@@ -1,5 +1,5 @@
 """版本號（給程式與更新功能共用）。"""
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.4"
 APP_TITLE = "Tangle 庫存／採購管理系統"
 REPO = "abc22420668-cell/tangle-inventory"
 EXE_NAME = "TangleInventory.exe"
