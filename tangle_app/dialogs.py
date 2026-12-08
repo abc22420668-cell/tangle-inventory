@@ -623,6 +623,87 @@ class PasswordDialog(BaseDialog):
         self.destroy()
 
 
+def toast(widget, text: str, ms: int = 1400):
+    """在父視窗底部浮出短暫提示（例如「已複製訂單號」）。"""
+    try:
+        top = tk.Toplevel(widget)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        frame = tk.Frame(top, bg="#222831", padx=14, pady=8)
+        frame.pack()
+        tk.Label(frame, text=text, bg="#222831", fg="#F2F2F2",
+                 font=("", 10)).pack()
+        top.update_idletasks()
+        pw, ph = widget.winfo_width(), widget.winfo_height()
+        x = widget.winfo_rootx() + max(0, (pw - top.winfo_width()) // 2)
+        y = widget.winfo_rooty() + ph - top.winfo_height() - 60
+        top.geometry(f"+{x}+{y}")
+        top.after(ms, top.destroy)
+        return top
+    except Exception:
+        return None
+
+
+LIGHT_COLOR = {"green": "#2E7D32", "yellow": "#F9A825", "red": "#C62828"}
+LIGHT_TEXT = {"green": "庫存足夠", "yellow": "在途可補", "red": "庫存不足"}
+LIGHT_TAG = {"green": "ok", "yellow": "wait", "red": "bad"}   # 對應 DataTable 的底色 tag
+
+
+class OrderSkusDialog(BaseDialog):
+    """雙擊訂單號：看這張訂單所有 SKU 的需求量、庫存是否足夠（綠／黃／紅燈）。"""
+
+    def __init__(self, master, store, order_no: str):
+        from .ui import DataTable
+        from .store import ORDER_KIND_TEXT
+        detail = store.order_detail(order_no)
+        super().__init__(master, f"訂單明細 — {order_no}", "940x560")
+        self.make_footer()
+        self._center()
+
+        head = ttk.Frame(self, padding=(14, 10))
+        head.pack(fill="x")
+        color = LIGHT_COLOR[detail["light"]]
+        top_line = ttk.Frame(head)
+        top_line.pack(anchor="w", fill="x")
+        tk.Label(top_line, text="●", fg=color, font=("", 20, "bold")).pack(side="left")
+        ttk.Label(top_line, text=f"{order_no}", font=("", 14, "bold")).pack(side="left", padx=(6, 10))
+        ttk.Label(top_line, text=detail["light_text"], foreground=color,
+                  font=("", 11, "bold")).pack(side="left")
+        when = []
+        if detail["placed_at"]:
+            when.append(f"成立時間 {detail['placed_at']}")
+        if detail["due_at"]:
+            when.append(f"過期時間 {detail['due_at']}")
+        if when:
+            ttk.Label(head, text="　｜　".join(when), foreground="#555").pack(anchor="w", pady=(4, 0))
+        kind_text = ORDER_KIND_TEXT.get(detail["lines"][0]["kind"], "") if detail["lines"] else ""
+        ttk.Label(head, text=f"類型：{kind_text}　｜　共 {len(detail['lines'])} 個 SKU　｜"
+                             f"{sum(x['need'] for x in detail['lines'])} 件",
+                  foreground="#555").pack(anchor="w", pady=(2, 0))
+
+        cols = [("light_text", "判定", 100, "center"), ("code", "代碼", 70, "center"),
+                ("name", "SKU 名稱", 215, "w"), ("need", "此訂單需要", 90, "center"),
+                ("stock", "現有庫存", 80, "center"), ("in_transit", "在途", 60, "center"),
+                ("shortage", "還缺", 60, "center"), ("raw_sku", "原始 SKU", 170, "w")]
+        self.table = DataTable(self, cols, height=8)
+        self.table.pack(fill="both", expand=True, padx=14, pady=(4, 8))
+        self.table.set_rows([{
+            "iid": f"{ln['code']}|{ln['raw_sku']}",
+            "light_text": LIGHT_TEXT[ln["light"]],
+            "code": ln["code"], "name": ln["name"], "need": ln["need"], "stock": ln["stock"],
+            "in_transit": ln["in_transit"], "shortage": ln["shortage"] or "",
+            "raw_sku": ln["raw_sku"], "tags": (LIGHT_TAG[ln["light"]],),
+        } for ln in detail["lines"]])
+
+        bar = self.footer
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="複製訂單號", command=lambda: (
+            self.clipboard_clear(), self.clipboard_append(order_no),
+            toast(self, f"已複製訂單號 {order_no}"))).pack(side="right", padx=(0, 8))
+        ttk.Label(bar, text="綠＝現有庫存足夠　黃＝不足但在途可補　紅＝不足且沒有在途",
+                  foreground="#555").pack(side="left")
+
+
 class LockBreakdownDialog(BaseDialog):
     """訂單已鎖明細：已安排／未安排／預購各鎖幾件，以及逐筆尚未出貨的訂單。"""
 
@@ -667,13 +748,27 @@ class LockBreakdownDialog(BaseDialog):
             "order_no": ln["order_no"],
             "kind_text": ORDER_KIND_TEXT.get(ln["kind"], ln["kind"]),
             "raw_sku": ln["raw_sku"], "qty": ln["qty"], "shipped": ln["shipped"],
-            "locked": ln["locked"], "placed_at": ln["placed_at"], "due_at": ln["due_at"],
+            "locked": ln["locked"],
+            "placed_at": (ln["placed_at"] + ("＊" if ln.get("placed_est") else "")),
+            "due_at": ln["due_at"],
             "tags": ("need",) if ln["kind"] == "PREORDER" else (),
         } for ln in info["lines"]])
 
+        def _copy_order(row):
+            order_no = row.get("order_no", "")
+            self.clipboard_clear()
+            self.clipboard_append(order_no)
+            toast(self, f"已複製訂單號 {order_no}")
+
+        def _show_order(row):
+            OrderSkusDialog(self, store, row.get("order_no", "")).show()
+
+        self.table.enable_gestures(on_longpress=_copy_order, on_double=_show_order)
+
         bar = self.footer
-        ttk.Label(bar, text=f"{len(info['lines'])} 筆尚未出貨的訂單明細"
-                             "（黃色＝預購）。已出貨的訂單已自動從鎖定移除。").pack(side="left")
+        ttk.Label(bar, text=f"{len(info['lines'])} 筆尚未出貨（依最近過期排序，黃色＝預購）"
+                             "　長按訂單號＝複製　雙擊訂單號＝看整張訂單　"
+                             "＊＝日期由訂單號推定，來源檔無此欄位").pack(side="left")
         ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
 
 

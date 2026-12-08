@@ -633,3 +633,88 @@ def test_consolidation_and_receive_archives_then_clears(store, tmp_path):
 
     with pytest.raises(ValueError):
         store.receive_consolidation("JY-100")             # 已清空，不能重複到貨
+
+
+# ---------------------------------------------------------------- 訂單時間／排序／燈號
+def _orders_xlsx(path, rows):
+    """rows: [(订单号, 订单成立时间, 订单过期时间, 商品SKU, 数量)]"""
+    return make_xlsx(path, [["订单号", "订单成立时间", "订单过期时间", "商品SKU", "数量"], *rows])
+
+
+def test_date_from_order_no_matches_shopee_prefix(store):
+    assert store.date_from_order_no("261207A4DEWR08") == "2026-12-07"
+    assert store.date_from_order_no("261231XYZ") == "2026-12-31"
+    assert store.date_from_order_no("ABC123") is None          # 非日期
+    assert store.date_from_order_no("261332ABC") is None       # 13 月
+
+
+def test_backfill_dates_from_order_no_marks_estimated(store, tmp_path):
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["261206AAAAA", "tangle-金屬款-銀色", 1]]), "ALLOCATED")
+    assert store.conn.execute("SELECT placed_at FROM orders").fetchone()["placed_at"] is None
+    rep = store.backfill_dates_from_order_no()
+    assert rep["filled"] == 1
+    row = store.conn.execute("SELECT placed_at, dates_estimated FROM orders").fetchone()
+    assert row["placed_at"] == "2026-12-06" and row["dates_estimated"] == 1
+
+
+def test_backfill_order_dates_does_not_overwrite(store, tmp_path):
+    store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261201AAAAA", "2026-12-01 10:00", "2026-12-02 23:59", "tangle-金屬款-銀色", 1]]))
+    store.import_orders(make_xlsx(tmp_path / "b.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["261206BBBBB", "tangle-金屬款-銀色", 1]]), "ALLOCATED")
+    before = store.conn.execute(
+        "SELECT placed_at FROM orders WHERE order_no='261201AAAAA'").fetchone()["placed_at"]
+    store.backfill_order_dates({"261201AAAAA": ("2099-01-01 00:00", "2099-01-02 00:00"),
+                                "261206BBBBB": ("2026-12-06 09:30", "2026-12-20 23:59")})
+    after = store.conn.execute(
+        "SELECT placed_at FROM orders WHERE order_no='261201AAAAA'").fetchone()["placed_at"]
+    new = store.conn.execute(
+        "SELECT placed_at, due_at FROM orders WHERE order_no='261206BBBBB'").fetchone()
+    assert after == before                                     # 已有值不覆蓋
+    assert new["placed_at"] == "2026-12-06 09:30" and new["due_at"] == "2026-12-20 23:59"
+
+
+def test_dup_import_fills_missing_dates(store, tmp_path):
+    """舊資料缺時間 → 再匯入含時間的同一檔時要補上（不新增列）。"""
+    store.import_orders(make_xlsx(tmp_path / "a.xlsx", [
+        ["订单号", "商品SKU", "数量"], ["261206CCCCC", "tangle-金屬款-銀色", 2]]), "ALLOCATED")
+    rep = store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261206CCCCC", "2026-12-06 08:00", "2026-12-07 23:59", "tangle-金屬款-銀色", 2]]))
+    assert rep["new"] == 0 and rep["dup"] == 1 and rep["dates_filled"] == 1
+    row = store.conn.execute("SELECT kind, placed_at, due_at FROM orders").fetchone()
+    assert row["kind"] == "ALLOCATED"                          # 不會被降級
+    assert row["placed_at"] == "2026-12-06 08:00" and row["due_at"] == "2026-12-07 23:59"
+
+
+def test_locked_breakdown_sorted_by_nearest_due(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 50]]))
+    store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261201LATE1", "2026-12-01 09:00", "2026-12-30 23:59", "tangle-金屬款-銀色", 1],
+        ["261202SOON1", "2026-12-02 09:00", "2026-12-05 19:00", "tangle-金屬款-銀色", 1],
+        ["261203MID01", "2026-12-03 09:00", "2026-12-10 23:59", "tangle-金屬款-銀色", 1],
+    ]))
+    sid = _sku_id(store, "金屬-銀")
+    lines = store.locked_breakdown(sid)["lines"]
+    assert [ln["order_no"] for ln in lines] == ["261202SOON1", "261203MID01", "261201LATE1"]
+
+
+def test_order_detail_traffic_lights(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 5], ["城市漫步-上海", 0], ["城市漫步-京都", 0]]))
+    store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261201ORDER1", "2026-12-01 09:00", "2026-12-20 23:59", "tangle-金屬款-銀色", 3],
+        ["261201ORDER1", "2026-12-01 09:00", "2026-12-20 23:59", "城市漫步 - 上海", 2],
+        ["261201ORDER1", "2026-12-01 09:00", "2026-12-20 23:59", "城市漫步 - 京都", 4],
+    ]))
+    # 上海：缺 2 件，但放 2 件在途 → 黃燈；京都：缺 4 件且無在途 → 紅燈；金屬：5≥3 → 綠燈
+    store.add_purchase_line("蝦皮", "PO-9", _sku_id(store, "城市漫步-上海"), 2)
+    d = store.order_detail("261201ORDER1")
+    lights = {ln["name"]: ln["light"] for ln in d["lines"]}
+    assert lights["金屬-銀"] == "green"
+    assert lights["城市漫步-上海"] == "yellow"
+    assert lights["城市漫步-京都"] == "red"
+    assert d["light"] == "red"                                  # 整張訂單取最差
+    sh = [ln for ln in d["lines"] if ln["name"] == "城市漫步-上海"][0]
+    assert sh["need"] == 2 and sh["stock"] == 0 and sh["in_transit"] == 2

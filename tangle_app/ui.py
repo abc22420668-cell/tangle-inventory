@@ -80,8 +80,57 @@ class DataTable(ttk.Frame):
         self.tree.tag_configure("neg", foreground="#C00000")
         self.tree.tag_configure("nontangle", foreground="#7A7A7A")
         self.tree.tag_configure("changed", background="#FFF7D6")
+        self.tree.tag_configure("ok", background="#E6F4EA", foreground="#1B5E20")
+        self.tree.tag_configure("wait", background="#FFF4CE", foreground="#7A5B00")
+        self.tree.tag_configure("bad", background="#FDE7E9", foreground="#B3261E")
         if on_select:
             self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
+
+    def enable_gestures(self, on_longpress=None, on_double=None, hold_ms=600):
+        """長按（hold_ms）與雙擊手勢；長按時若接著發生雙擊，會取消長按。"""
+        self.on_longpress = on_longpress
+        self.on_double = on_double
+        self._hold_ms = hold_ms
+        self._hold_id = None
+        self._hold_row = None
+        self.tree.bind("<ButtonPress-1>", self._g_press, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._g_release, add="+")
+        self.tree.bind("<Double-Button-1>", self._g_double, add="+")
+        self.tree.bind("<Leave>", lambda e: self._g_cancel(), add="+")
+
+    def _g_cancel(self):
+        if self._hold_id:
+            try:
+                self.after_cancel(self._hold_id)
+            except Exception:
+                pass
+        self._hold_id = None
+        self._hold_row = None
+
+    def _g_press(self, event):
+        self._g_cancel()
+        iid = str(self.tree.identify_row(event.y))
+        row = self._rows.get(iid)
+        if row and getattr(self, "on_longpress", None):
+            self._hold_row = row
+            self._hold_id = self.after(self._hold_ms, self._g_fire)
+
+    def _g_fire(self):
+        self._hold_id = None
+        row, self._hold_row = self._hold_row, None
+        if row and getattr(self, "on_longpress", None):
+            self.on_longpress(row)
+
+    def _g_release(self, event):
+        self._g_cancel()
+
+    def _g_double(self, event):
+        self._g_cancel()
+        iid = str(self.tree.identify_row(event.y))
+        row = self._rows.get(iid)
+        if row and getattr(self, "on_double", None):
+            self.on_double(row)
+            return "break"
 
     def set_rows(self, rows, image_resolver=None):
         self._rows = {str(r["iid"]): r for r in rows}
@@ -137,7 +186,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.5.2")
+        self.title("Tangle 庫存／採購管理系統 v1.6.0")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -1385,7 +1434,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.5.2\n\n"
+            "Tangle 庫存／採購管理系統 v1.6.0\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")

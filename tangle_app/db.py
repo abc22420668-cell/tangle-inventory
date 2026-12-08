@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS orders (
     image_url   TEXT,
     batch_id    INTEGER REFERENCES batch(id),
     imported_at TEXT NOT NULL,
+    placed_at   TEXT,               -- 訂單成立時間
+    due_at      TEXT,               -- 訂單過期時間
+    dates_estimated INTEGER NOT NULL DEFAULT 0,   -- 1＝日期由訂單號推定（來源檔沒有此欄位）
     UNIQUE(order_no, raw_sku)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_kind ON orders(kind, sku_id);

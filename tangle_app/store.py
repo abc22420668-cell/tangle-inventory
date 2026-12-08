@@ -127,6 +127,9 @@ class Store:
             self.conn.execute("ALTER TABLE orders ADD COLUMN placed_at TEXT")
         if ocols and "due_at" not in ocols:
             self.conn.execute("ALTER TABLE orders ADD COLUMN due_at TEXT")
+        if ocols and "dates_estimated" not in ocols:
+            self.conn.execute(
+                "ALTER TABLE orders ADD COLUMN dates_estimated INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
         # 一次性：v1.3.0 之前已匯入的出貨都已反映在現有庫存 → 把「已出貨」計數歸零起點設在最後一筆
         if self.get_meta("shipped_reset_id") is None:
@@ -553,6 +556,7 @@ class Store:
         new = dup = bad = 0
         upgraded = 0
         ignored = 0
+        dates_filled = 0
         new_skus, auto_matched, dup_samples = [], [], []
         for rec in sheet["rows"]:
             order_no = str(rec.get("order_no") or "").strip()
@@ -583,6 +587,15 @@ class Store:
                     upgraded += 1
                 else:
                     dup += 1
+                    # 舊資料沒收到時間 → 用這次匯入的檔案補齊（不覆蓋已有的）
+                    cur = self.conn.execute(
+                        "SELECT placed_at,due_at FROM orders WHERE id=?", (exists["id"],)).fetchone()
+                    if (placed_at and not cur["placed_at"]) or (due_at and not cur["due_at"]):
+                        self.conn.execute(
+                            "UPDATE orders SET placed_at=COALESCE(placed_at,?),"
+                            " due_at=COALESCE(due_at,?) WHERE id=?",
+                            (placed_at, due_at, exists["id"]))
+                        dates_filled += 1
                     if len(dup_samples) < 20:
                         dup_samples.append(f"{order_no} / {raw_sku}")
                 continue
@@ -608,7 +621,7 @@ class Store:
         self.conn.commit()
         self._finish_batch(batch_id, new, dup, bad + ignored)
         return {"batch_id": batch_id, "kind": kind, "new": new, "dup": dup, "skipped": bad,
-                "ignored": ignored, "upgraded": upgraded,
+                "ignored": ignored, "upgraded": upgraded, "dates_filled": dates_filled,
                 "new_skus": new_skus, "auto_matched": auto_matched, "dup_samples": dup_samples,
                 "sheet": sheet}
 
@@ -629,7 +642,7 @@ class Store:
         batch_id = self._new_batch("unallocated", path, len(sheet["rows"]),
                                    note=f"未安排訂單（預購門檻 {threshold_days:g} 天）")
         new = dup = bad = ignored = upgraded = 0
-        n_pre = n_pending = no_date = 0
+        n_pre = n_pending = no_date = dates_filled = 0
         new_skus, auto_matched, dup_samples = [], [], []
         for rec in sheet["rows"]:
             order_no = str(rec.get("order_no") or "").strip()
@@ -663,6 +676,14 @@ class Store:
                     upgraded += 1
                 else:
                     dup += 1
+                    cur = self.conn.execute(
+                        "SELECT placed_at,due_at FROM orders WHERE id=?", (exists["id"],)).fetchone()
+                    if (placed_at and not cur["placed_at"]) or (due_at and not cur["due_at"]):
+                        self.conn.execute(
+                            "UPDATE orders SET placed_at=COALESCE(placed_at,?),"
+                            " due_at=COALESCE(due_at,?) WHERE id=?",
+                            (placed_at, due_at, exists["id"]))
+                        dates_filled += 1
                     if len(dup_samples) < 20:
                         dup_samples.append(f"{order_no} / {raw_sku}")
                 continue
@@ -686,7 +707,8 @@ class Store:
         self.conn.commit()
         self._finish_batch(batch_id, new, dup, bad + ignored)
         return {"batch_id": batch_id, "new": new, "dup": dup, "skipped": bad, "ignored": ignored,
-                "upgraded": upgraded, "pending": n_pending, "preorder": n_pre,
+                "upgraded": upgraded, "dates_filled": dates_filled,
+                "pending": n_pending, "preorder": n_pre,
                 "no_date": no_date, "threshold_days": threshold_days,
                 "new_skus": new_skus, "auto_matched": auto_matched, "dup_samples": dup_samples,
                 "sheet": sheet}
@@ -1268,13 +1290,16 @@ class Store:
         parts = self._locked_by_kind.get(sku_id, {})
         rows = self.conn.execute(
             "SELECT o.order_no, o.kind, o.qty, o.raw_sku, o.placed_at, o.due_at,"
+            "       o.dates_estimated,"
             " COALESCE(sh.q,0) AS shipped"
             " FROM orders o"
             " LEFT JOIN (SELECT order_no, sku_id, SUM(qty) q FROM shipment"
             "            GROUP BY order_no, sku_id) sh"
             "   ON sh.order_no=o.order_no AND sh.sku_id=o.sku_id"
             " WHERE o.sku_id=? AND o.kind IN ('ALLOCATED','PENDING','PREORDER')"
-            " ORDER BY o.kind, o.order_no", (sku_id,)).fetchall()
+            " ORDER BY (o.due_at IS NULL OR o.due_at=''), o.due_at,"
+            "          (o.placed_at IS NULL OR o.placed_at=''), o.placed_at, o.order_no",
+            (sku_id,)).fetchall()
         lines = []
         for r in rows:
             rest = int(r["qty"] or 0) - int(r["shipped"] or 0)
@@ -1283,12 +1308,99 @@ class Store:
             lines.append({"order_no": r["order_no"], "kind": r["kind"], "raw_sku": r["raw_sku"],
                           "qty": int(r["qty"] or 0), "shipped": int(r["shipped"] or 0),
                           "locked": rest, "placed_at": r["placed_at"] or "",
-                          "due_at": r["due_at"] or ""})
+                          "due_at": r["due_at"] or "",
+                          "placed_est": bool(r["dates_estimated"]),
+                          "dates_estimated": bool(r["dates_estimated"])})
         return {"allocated": int(parts.get("ALLOCATED", 0)),
                 "pending": int(parts.get("PENDING", 0)),
                 "preorder": int(parts.get("PREORDER", 0)),
                 "total": sum(int(v) for v in parts.values()),
                 "lines": lines}
+
+    def order_detail(self, order_no: str) -> dict:
+        """一張訂單裡所有 SKU 的需求量、現有庫存、在途，並給出燈號。
+
+        綠：現有庫存足夠　黃：現有不足但在途可補　紅：現有不足且沒有在途
+        """
+        stock = {int(r["id"]): int(r["stock"] or 0) for r in self.overview()}
+        transit = self._in_transit()
+        lines = []
+        for r in self.conn.execute(
+                "SELECT o.order_no, o.kind, o.raw_sku, o.sku_id, SUM(o.qty) qty,"
+                "       MAX(o.placed_at) placed_at, MAX(o.due_at) due_at,"
+                "       s.code, s.name"
+                "  FROM orders o LEFT JOIN sku s ON s.id=o.sku_id"
+                " WHERE o.order_no=? AND o.kind IN ('ALLOCATED','PENDING','PREORDER')"
+                " GROUP BY o.sku_id, o.raw_sku"
+                " ORDER BY s.code", (order_no,)).fetchall():
+            sid = int(r["sku_id"])
+            need = int(r["qty"] or 0)
+            have = stock.get(sid, 0)
+            way = int(transit.get(sid, 0))
+            if have >= need:
+                light, label = "green", "庫存足夠"
+            elif have + way >= need:
+                light, label = "yellow", "庫存不足，在途可補"
+            else:
+                light, label = "red", "庫存不足且無在途"
+            lines.append({"order_no": r["order_no"], "kind": r["kind"], "raw_sku": r["raw_sku"],
+                          "code": r["code"] or "", "name": r["name"] or r["raw_sku"],
+                          "need": need, "stock": have, "in_transit": way,
+                          "shortage": max(0, need - have), "light": light, "light_text": label,
+                          "placed_at": r["placed_at"] or "", "due_at": r["due_at"] or ""})
+        order = {"order_no": order_no, "lines": lines}
+        order["light"] = ("red" if any(x["light"] == "red" for x in lines)
+                          else "yellow" if any(x["light"] == "yellow" for x in lines)
+                          else "green")
+        order["light_text"] = {"green": "全部庫存足夠", "yellow": "部分需等途（在途可補）",
+                               "red": "部分庫存不足且無在途"}[order["light"]]
+        order["placed_at"] = next((x["placed_at"] for x in lines if x["placed_at"]), "")
+        order["due_at"] = next((x["due_at"] for x in lines if x["due_at"]), "")
+        return order
+
+    @staticmethod
+    def date_from_order_no(order_no: str) -> str | None:
+        """蝦皮訂單號前 6 碼是下單日期（YYMMDD）；已知資料 74/74 相符。"""
+        import datetime as _dt
+        head = (order_no or "")[:6]
+        if len(head) != 6 or not head.isdigit():
+            return None
+        try:
+            return _dt.date(2000 + int(head[0:2]), int(head[2:4]), int(head[4:6])).isoformat()
+        except ValueError:
+            return None
+
+    def backfill_dates_from_order_no(self, only_missing: bool = True) -> dict:
+        """訂單號推回「下單日期」（只有日期、沒有時刻），並標記 dates_estimated=1。"""
+        sql = ("SELECT id, order_no, placed_at FROM orders"
+               + (" WHERE placed_at IS NULL OR placed_at=''" if only_missing else ""))
+        filled = 0
+        for row in self.conn.execute(sql).fetchall():
+            guess = self.date_from_order_no(row["order_no"])
+            if not guess:
+                continue
+            self.conn.execute(
+                "UPDATE orders SET placed_at=?, dates_estimated=1 WHERE id=?",
+                (guess, row["id"]))
+            filled += 1
+        self.conn.commit()
+        return {"filled": filled}
+
+    def backfill_order_dates(self, mapping: dict) -> dict:
+        """把 {訂單號: (成立時間, 過期時間)} 補進缺時間的訂單列（不覆蓋已有值）。"""
+        filled = 0
+        for order_no, (placed, due) in mapping.items():
+            cur = self.conn.execute(
+                "SELECT id, placed_at, due_at FROM orders WHERE order_no=?", (order_no,)).fetchall()
+            for row in cur:
+                if (placed and not row["placed_at"]) or (due and not row["due_at"]):
+                    self.conn.execute(
+                        "UPDATE orders SET placed_at=COALESCE(placed_at,?),"
+                        " due_at=COALESCE(due_at,?) WHERE id=?",
+                        (placed or None, due or None, row["id"]))
+                    filled += 1
+        self.conn.commit()
+        return {"filled": filled}
 
     def overview(self) -> list[dict]:
         sums = self._ledger_sums()
