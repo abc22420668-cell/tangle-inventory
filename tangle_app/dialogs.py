@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -878,6 +880,8 @@ class UpdateDialog(BaseDialog):
         self.info = info
         self.on_done = on_done
         self._busy = False
+        self._q: queue.Queue = queue.Queue()     # 背景執行緒只能丟訊息，Tk 由主執行緒更新
+        self._poll_job = None
 
         head = ttk.Frame(self, padding=(16, 12))
         head.pack(fill="x")
@@ -932,31 +936,54 @@ class UpdateDialog(BaseDialog):
         self.go_btn.state(["disabled"])
         self.state_var.set("正在下載…")
         self.progress.configure(value=0)
-        self.after(50, lambda: self._download_worker(target))
+        threading.Thread(target=self._download_worker, args=(target,), daemon=True).start()
+        self._poll_queue()
 
     def _download_worker(self, target: str):
+        """背景執行緒：只做網路與檔案工作，訊息一律丟進 queue。"""
         import tempfile
         from . import update as upd
         dest = os.path.join(tempfile.gettempdir(), f"tangle_update_dl_{os.getpid()}.zip")
 
         def progress(done, total):
-            pct = (done * 100.0 / total) if total else 0
-            self.after(0, lambda: (self.progress.configure(value=pct),
-                                   self.state_var.set(
-                                       f"下載中… {done/1048576:.1f} / {total/1048576:.1f} MB"
-                                       if total else f"下載中… {done/1048576:.1f} MB")))
+            self._q.put(("progress", done, total))
 
         try:
             upd.download(self.info["url"], dest, progress=progress)
             if not upd.verify_zip(dest):
                 raise RuntimeError("下載的檔案不完整或格式不對。")
-            self.after(0, lambda: self.state_var.set("下載完成，正在準備更新…"))
+            self._q.put(("state", "下載完成，正在準備更新…"))
             src = upd.stage(dest, self.info["latest"])
             script = upd.write_apply_script(src, target)
-            self.after(0, lambda: self._ready(script))
+            self._q.put(("ready", script))
         except Exception as exc:                      # noqa: BLE001
-            msg = str(exc)
-            self.after(0, lambda: self._failed(msg))
+            self._q.put(("fail", str(exc)))
+
+    def _poll_queue(self):
+        """主執行緒輪詢：把背景進度畫到畫面上。"""
+        try:
+            while True:
+                msg = self._q.get_nowait()
+                kind = msg[0]
+                if kind == "progress":
+                    _, done, total = msg
+                    pct = (done * 100.0 / total) if total else 0
+                    self.progress.configure(value=pct)
+                    self.state_var.set(
+                        f"下載中… {done/1048576:.1f} / {total/1048576:.1f} MB" if total
+                        else f"下載中… {done/1048576:.1f} MB")
+                elif kind == "state":
+                    self.state_var.set(msg[1])
+                elif kind == "ready":
+                    self._ready(msg[1])
+                    return
+                elif kind == "fail":
+                    self._failed(msg[1])
+                    return
+        except queue.Empty:
+            pass
+        if self._busy:
+            self._poll_job = self.after(120, self._poll_queue)
 
     def _ready(self, script: str):
         from . import update as upd
