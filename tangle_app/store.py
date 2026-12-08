@@ -226,7 +226,7 @@ class Store:
 
     def create_sku(self, name: str, is_tangle: bool | None = None,
                    image_url: str | None = None, note: str | None = None,
-                   brand: str | None = None) -> int:
+                   brand: str | None = None, series: str | None = None) -> int:
         name = str(name).strip()
         norm_name = nz.norm(name)
         row = self.conn.execute("SELECT id FROM sku WHERE norm_name = ?", (norm_name,)).fetchone()
@@ -241,8 +241,9 @@ class Store:
         cur = self.conn.execute(
             "INSERT INTO sku(code,name,norm_name,series,brand,is_tangle,image_url,note,created_at,updated_at)"
             " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (self._next_code(), name, norm_name, nz.series_of(name), brand, 1 if is_tangle else 0,
-             image_url, note, ts, ts),
+            (self._next_code(), name, norm_name,
+             (str(series).strip() if series else nz.series_of(name)), brand,
+             1 if is_tangle else 0, image_url, note, ts, ts),
         )
         self.conn.commit()
         return cur.lastrowid
@@ -301,6 +302,24 @@ class Store:
         rows = self.conn.execute(
             "SELECT id,code,name FROM sku WHERE brand IS NULL OR TRIM(brand)='' ORDER BY code").fetchall()
         return [dict(r) for r in rows]
+
+    def discard_sku_if_unused(self, sku_id: int) -> bool:
+        """把「剛建立、還沒有任何訂單／採購／流水／出貨」的 SKU 收回（用於取消操作）。"""
+        row = self.conn.execute("SELECT id FROM sku WHERE id=?", (sku_id,)).fetchone()
+        if row is None:
+            return False
+        used = self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM orders WHERE sku_id=?)"
+            "     + (SELECT COUNT(*) FROM purchase WHERE sku_id=?)"
+            "     + (SELECT COUNT(*) FROM ledger WHERE sku_id=?)"
+            "     + (SELECT COUNT(*) FROM shipment WHERE sku_id=?)",
+            (sku_id, sku_id, sku_id, sku_id)).fetchone()[0]
+        if used:
+            return False
+        self.conn.execute("DELETE FROM alias WHERE sku_id=?", (sku_id,))
+        self.conn.execute("DELETE FROM sku WHERE id=?", (sku_id,))
+        self.conn.commit()
+        return True
 
     def purge_sku(self, sku_id: int, add_ignore: bool = True) -> dict:
         """徹底移除一個 SKU 及其訂單／流水／採購／出貨紀錄，並把它的外部字串列入忽略清單。"""

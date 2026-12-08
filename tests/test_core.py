@@ -752,3 +752,40 @@ def test_order_summary_all_sufficient_is_green(store, tmp_path):
         ["261203CCC333", "2026-12-03 09:00", "2026-12-25 23:59", "tangle-金屬款-銀色", 3]]))
     row = store.order_summary_rows()[0]
     assert row["light"] == "green" and row["light_text"] == "可出貨" and row["shortage"] == 0
+
+
+# ---------------------------------------------------------------- 新增 SKU（採購時）
+def test_create_sku_with_explicit_series(store):
+    sid = store.create_sku("城市漫步-大阪", brand="Tangle", series="城市漫步")
+    row = store.conn.execute("SELECT code, name, series, brand FROM sku WHERE id=?", (sid,)).fetchone()
+    assert row["name"] == "城市漫步-大阪" and row["series"] == "城市漫步"
+    assert row["brand"] == "Tangle" and row["code"].startswith("T")
+    # 同名（含裝飾字）不會重複建立
+    sid2 = store.create_sku("tangle扭扭樂-城市漫步-大阪", brand="Tangle")
+    assert sid2 == sid
+
+
+def test_new_sku_can_be_purchased_and_received(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10]]))
+    new_id = store.create_sku("全新-測試款", brand="Tangle", series="全新")
+    store.add_purchase_line("淘寶", "PO-NEW", new_id, 6)
+
+    row = [r for r in store.overview() if r["id"] == new_id][0]
+    assert row["stock"] == 0 and row["in_transit"] == 6        # 新品項：庫存 0、在途 6
+
+    store.assign_consolidation("JY-NEW", ["PO-NEW"])
+    store.receive_consolidation("JY-NEW")
+    row = [r for r in store.overview() if r["id"] == new_id][0]
+    assert row["stock"] == 6 and row["in_transit"] == 0
+
+
+def test_discard_sku_if_unused(store, tmp_path):
+    sid = store.create_sku("取消用-測試", brand="Tangle")
+    assert store.discard_sku_if_unused(sid) is True            # 沒任何紀錄 → 收回
+    assert store.conn.execute("SELECT COUNT(*) FROM sku WHERE id=?", (sid,)).fetchone()[0] == 0
+
+    sid2 = store.create_sku("保留用-測試", brand="Tangle")
+    store.add_purchase_line("蝦皮", "PO-KEEP", sid2, 1)
+    assert store.discard_sku_if_unused(sid2) is False           # 已有採購紀錄 → 保留
+    assert store.conn.execute("SELECT COUNT(*) FROM sku WHERE id=?", (sid2,)).fetchone()[0] == 1

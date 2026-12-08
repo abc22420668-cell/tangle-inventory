@@ -5,6 +5,7 @@ import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from . import normalize as nz
 from .db import now_str
 from .excelio import FIELD_LABEL
 
@@ -866,6 +867,84 @@ class MergeSkuDialog(BaseDialog):
         self.destroy()
 
 
+class NewSkuDialog(BaseDialog):
+    """在新增採購單時，直接建立一個資料庫裡還沒有的 SKU。"""
+
+    def __init__(self, master, store, brand_hint: str = "", series_hint: str = ""):
+        super().__init__(master, "新增 SKU（採購新品項）", "580x340")
+        self.make_footer()
+        self._center()
+        self.store = store
+        rows = store.overview()
+        brands = sorted({(r.get("brand") or "").strip() for r in rows if (r.get("brand") or "").strip()})
+        series = sorted({(r.get("series") or "").strip() for r in rows if (r.get("series") or "").strip()})
+        next_code = store._next_code()
+
+        form = ttk.Frame(self, padding=(18, 14))
+        form.pack(fill="x")
+        ttk.Label(form, text="這個 SKU 不在清單裡？在這裡建立，會同時加入採購明細",
+                  font=("", 10), foreground="#555").grid(row=0, column=0, columnspan=2, sticky="w",
+                                                        pady=(0, 10))
+        ttk.Label(form, text="① 品牌").grid(row=1, column=0, sticky="w")
+        self.brand_var = tk.StringVar(value=brand_hint or (brands[0] if brands else "Tangle"))
+        ttk.Combobox(form, textvariable=self.brand_var, values=brands, width=22).grid(
+            row=2, column=0, sticky="w", pady=(0, 8))
+
+        ttk.Label(form, text="② 系列").grid(row=1, column=1, sticky="w", padx=(14, 0))
+        self.series_var = tk.StringVar(value=series_hint)
+        ttk.Combobox(form, textvariable=self.series_var, values=series, width=22).grid(
+            row=2, column=1, sticky="w", pady=(0, 8))
+
+        ttk.Label(form, text="③ SKU 名稱（例如：城市漫步-大阪）").grid(
+            row=3, column=0, columnspan=2, sticky="w")
+        self.name_var = tk.StringVar()
+        entry = ttk.Entry(form, textvariable=self.name_var, width=52)
+        entry.grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        entry.focus_set()
+
+        ttk.Label(form, text="④ 數量").grid(row=5, column=0, sticky="w")
+        self.qty_var = tk.StringVar(value="1")
+        ttk.Entry(form, textvariable=self.qty_var, width=8).grid(row=6, column=0, sticky="w")
+
+        ttk.Label(form, text=f"代碼：{next_code}（自動編號）", foreground="#555").grid(
+            row=6, column=1, sticky="w", padx=(14, 0))
+        ttk.Label(form, text="建立後會出現在 SKU 清單，庫存從 0 開始；採購到貨才計入庫存。",
+                  foreground="#555", wraplength=500).grid(row=7, column=0, columnspan=2,
+                                                          sticky="w", pady=(10, 0))
+
+        bar = self.footer
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="建立並加入明細", command=self._ok).pack(side="right", padx=8)
+        self.bind("<Return>", lambda e: self._ok())
+
+    def _ok(self):
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showinfo("新增 SKU", "請填 SKU 名稱。", parent=self)
+            return
+        try:
+            qty = int(str(self.qty_var.get()).strip())
+        except ValueError:
+            messagebox.showinfo("新增 SKU", "數量請填整數。", parent=self)
+            return
+        if qty <= 0:
+            messagebox.showinfo("新增 SKU", "數量大於 0。", parent=self)
+            return
+        exist = self.store.conn.execute(
+            "SELECT id, code, name FROM sku WHERE norm_name=?", (nz.norm(name),)).fetchone()
+        if exist:
+            messagebox.showinfo("新增 SKU",
+                                f"已經有相同的 SKU：{exist['code']} {exist['name']}\n"
+                                "已直接幫你加入明細。", parent=self)
+            self.result = {"sku_id": exist["id"], "qty": qty, "created": False}
+            self.destroy()
+            return
+        sku_id = self.store.create_sku(name, brand=self.brand_var.get().strip() or None,
+                                       series=self.series_var.get().strip() or None)
+        self.result = {"sku_id": sku_id, "qty": qty, "created": True, "name": name}
+        self.destroy()
+
+
 class PurchaseEntryDialog(BaseDialog):
     """新增採購單（手動）：採購平臺 + 採購訂單號 + 多筆 SKU／數量。"""
 
@@ -873,10 +952,12 @@ class PurchaseEntryDialog(BaseDialog):
 
     def __init__(self, master, store):
         from .ui import DataTable
-        super().__init__(master, "新增採購單（手動輸入）", "820x600")
+        super().__init__(master, "新增採購單（手動輸入）", "900x600")
         self.make_footer()
         self.store = store
         self.lines: list[tuple[int, int]] = []
+        self._new_sku_ids: list[int] = []      # 這次對話框內新建的 SKU（取消時收回）
+        self._saved = False
         rows = store.overview()
         self.sku_map = {f"{r['code']}　{r['name']}": r for r in rows}
         sku_values = list(self.sku_map.keys())
@@ -912,7 +993,8 @@ class PurchaseEntryDialog(BaseDialog):
         ttk.Label(add, text="數量").grid(row=0, column=3, sticky="w", padx=(12, 0))
         self.qty_var = tk.StringVar(value="1")
         ttk.Entry(add, textvariable=self.qty_var, width=6).grid(row=1, column=3, padx=(12, 0))
-        ttk.Button(add, text="加入明細", command=self._add_line).grid(row=1, column=4, padx=10)
+        ttk.Button(add, text="加入明細", command=self._add_line).grid(row=1, column=4, padx=(10, 4))
+        ttk.Button(add, text="＋ 新 SKU…", width=11, command=self._new_sku).grid(row=1, column=5, padx=(0, 4))
 
         self.brand_cb.bind("<<ComboboxSelected>>", lambda e: self._load_series())
         self.series_cb.bind("<<ComboboxSelected>>", lambda e: self._load_items())
@@ -1006,6 +1088,36 @@ class PurchaseEntryDialog(BaseDialog):
         self.qty_var.set("1")
         self._refresh()
 
+    def _new_sku(self):
+        dlg = NewSkuDialog(self, self.store, brand_hint=self.brand_var.get(),
+                           series_hint=self.series_var.get())
+        res = dlg.show()
+        if not res:
+            return
+        if res.get("created"):
+            self._new_sku_ids.append(res["sku_id"])
+        # 重新載入三層選單，並把新建的 SKU 選好
+        self.all_skus = self.store.overview()
+        self._load_brands()
+        row = next((r for r in self.all_skus if r["id"] == res["sku_id"]), None)
+        if row:
+            self.brand_var.set((row.get("brand") or "").strip() or "（無品牌）")
+            self._load_series()
+            self.series_var.set((row.get("series") or "").strip() or "（未分類）")
+            self._load_items()
+            label = next((k for k, v in self.sku_map.items() if v["id"] == row["id"]), "")
+            if label:
+                self.sku_var.set(label)
+        self.lines.append((res["sku_id"], res["qty"]))
+        self._refresh()
+
+    def destroy(self):
+        # 沒有儲存就關掉 → 把這次剛建立、還沒被使用的 SKU 收回
+        if not getattr(self, "_saved", True):
+            for sid in getattr(self, "_new_sku_ids", []):
+                self.store.discard_sku_if_unused(sid)
+        super().destroy()
+
     def _del_line(self):
         row = self.table.selected()
         if not row:
@@ -1025,6 +1137,7 @@ class PurchaseEntryDialog(BaseDialog):
         for sku_id, qty in self.lines:
             self.store.add_purchase_line(self.platform_var.get(), po, sku_id, qty)
             n += 1
+        self._saved = True
         self.result = {"platform": self.platform_var.get(), "po_no": po,
                        "lines": n, "qty": sum(q for _, q in self.lines)}
         self.destroy()
