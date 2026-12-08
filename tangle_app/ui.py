@@ -10,7 +10,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 
-from . import excelio
+from . import dialogs, excelio
 from .db import now_str
 from . import keyblob
 from .cloud import CloudSync
@@ -86,10 +86,16 @@ class DataTable(ttk.Frame):
         if on_select:
             self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
 
-    def enable_gestures(self, on_longpress=None, on_double=None, hold_ms=600):
-        """長按（hold_ms）與雙擊手勢；長按時若接著發生雙擊，會取消長按。"""
+    def enable_gestures(self, on_longpress=None, on_double=None, hold_ms=600,
+                        on_click=None, click_column=None):
+        """長按（hold_ms）、雙擊、以及「點擊指定欄位」手勢。
+
+        長按觸發後，放開滑鼠不會再觸發點擊。
+        """
         self.on_longpress = on_longpress
         self.on_double = on_double
+        self.on_click = on_click
+        self.click_column = click_column
         self._hold_ms = hold_ms
         self._hold_id = None
         self._hold_row = None
@@ -109,6 +115,8 @@ class DataTable(ttk.Frame):
 
     def _g_press(self, event):
         self._g_cancel()
+        self._g_fired = False
+        self._g_event = event
         iid = str(self.tree.identify_row(event.y))
         row = self._rows.get(iid)
         if row and getattr(self, "on_longpress", None):
@@ -119,13 +127,26 @@ class DataTable(ttk.Frame):
         self._hold_id = None
         row, self._hold_row = self._hold_row, None
         if row and getattr(self, "on_longpress", None):
+            self._g_fired = True
             self.on_longpress(row)
 
     def _g_release(self, event):
+        if self._hold_id:
+            self._g_cancel()
+            if (not getattr(self, "_g_fired", False)
+                    and getattr(self, "on_click", None)
+                    and getattr(self, "click_column", None) is not None
+                    and self.tree.identify_region(event.x, event.y) == "cell"
+                    and self.tree.identify_column(event.x) == f"#{self.click_column + 1}"):
+                row = self._rows.get(str(self.tree.identify_row(event.y)))
+                if row:
+                    self.on_click(row)
         self._g_cancel()
+        self._g_fired = False
 
     def _g_double(self, event):
         self._g_cancel()
+        self._g_fired = True
         iid = str(self.tree.identify_row(event.y))
         row = self._rows.get(iid)
         if row and getattr(self, "on_double", None):
@@ -186,7 +207,7 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.6.0")
+        self.title("Tangle 庫存／採購管理系統 v1.6.1")
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -657,13 +678,17 @@ class MainWindow(tk.Tk):
         self.order_search_var.trace_add("write", lambda *_: self.refresh_orders())
         self.order_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.order_summary, font=f(True)).pack(side="right", padx=8)
-        cols = [("order_no", "訂單號", 155, "w"), ("kind_text", "類型", 65, "center"),
-                ("raw_sku", "原始 SKU 字串", 230, "w"), ("name", "對應 SKU", 190, "w"),
-                ("qty", "數量", 55, "center"), ("shipped", "已出貨", 55, "center"),
-                ("remaining", "剩餘鎖定", 65, "center"), ("state_text", "狀態", 85, "center"),
-                ("placed_at", "成立時間", 130, "center"), ("due_at", "過期時間", 130, "center")]
+        cols = [("order_no", "訂單號", 150, "w"), ("light_text", "能否出貨", 90, "center"),
+                ("kind_text", "類型", 65, "center"), ("sku_count", "SKU 種數", 75, "center"),
+                ("total_qty", "總件數", 65, "center"), ("shortage", "還缺", 55, "center"),
+                ("sku_brief", "SKU（摘要）", 300, "w"),
+                ("placed_at", "成立時間", 140, "center"), ("due_at", "過期時間", 140, "center")]
         self.order_table = DataTable(self.tab_orders, cols, height=26)
         self.order_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        ttk.Label(self.tab_orders, foreground="#555", text=(
+            "一張訂單一列（同一訂單的 SKU 都在同一列）　｜　綠＝可出貨　黃＝等途補　紅＝缺貨"
+            "　｜　點訂單號＝看這張訂單全部 SKU　長按訂單號＝複製　｜　＊＝日期由訂單號推定"
+        )).pack(anchor="w", padx=8, pady=(0, 4))
 
     def refresh_orders(self):
         kw = self.order_search_var.get().strip().lower()
@@ -684,21 +709,36 @@ class MainWindow(tk.Tk):
             return
         kind = {"已安排": "ALLOCATED", "未安排": "PENDING",
                 "預購": "PREORDER"}.get(self.order_kind_var.get())
-        rows = self.store.order_rows(kind)
+        rows = self.store.order_summary_rows(kind)
         if kw:
-            rows = [r for r in rows if kw in r["order_no"].lower() or kw in r["raw_sku"].lower()
-                    or kw in r["name"].lower()]
+            rows = [r for r in rows if kw in r["order_no"].lower()
+                    or kw in r["sku_brief"].lower()]
+        tag = {"green": "ok", "yellow": "wait", "red": "bad"}
         self.order_table.set_rows([{
-            "iid": str(r["id"]), "order_no": r["order_no"], "kind_text": r["kind_text"],
-            "raw_sku": r["raw_sku"], "name": r["name"], "qty": r["qty"],
-            "shipped": r.get("shipped", 0), "remaining": r.get("remaining", r["qty"]),
-            "state_text": r.get("state_text", ""),
-            "placed_at": r.get("placed_at") or "", "due_at": r.get("due_at") or "",
-            "tags": ("need",) if r["kind"] == "PREORDER" else (),
+            "iid": r["order_no"], "order_no": r["order_no"],
+            "light_text": r["light_text"], "kind_text": r["kind_text"],
+            "sku_count": r["sku_count"], "total_qty": r["total_qty"],
+            "shortage": r["shortage"] or "", "sku_brief": r["sku_brief"],
+            "placed_at": r["placed_at"] + ("＊" if r["est"] else ""),
+            "due_at": r["due_at"], "tags": (tag[r["light"]],),
         } for r in rows])
-        st = self.store.stats()
-        self.order_summary.set(f"已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}"
-                               f"／預購 {st['orders_preorder']} 筆（訂單已鎖合計 {st['locked_total']} 件）")
+
+        def _copy_order(row):
+            order_no = row.get("order_no", "")
+            self.clipboard_clear()
+            self.clipboard_append(order_no)
+            dialogs.toast(self, f"已複製訂單號 {order_no}")
+
+        def _open_order(row):
+            dialogs.OrderSkusDialog(self, self.store, row.get("order_no", "")).show()
+
+        self.order_table.enable_gestures(on_longpress=_copy_order, on_double=_open_order,
+                                         on_click=_open_order, click_column=0)
+        n_ok = sum(1 for r in rows if r["light"] == "green")
+        n_wait = sum(1 for r in rows if r["light"] == "yellow")
+        n_bad = sum(1 for r in rows if r["light"] == "red")
+        self.order_summary.set(f"{len(rows)} 張訂單：可出貨 {n_ok}／等途補 {n_wait}／缺貨 {n_bad}"
+                               f"（共 {sum(r['total_qty'] for r in rows)} 件）")
 
     # ------------------------------------------------------------ 對照與設定
     def _build_mapping_tab(self):
@@ -1434,7 +1474,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.6.0\n\n"
+            "Tangle 庫存／採購管理系統 v1.6.1\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")

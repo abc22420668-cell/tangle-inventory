@@ -718,3 +718,37 @@ def test_order_detail_traffic_lights(store, tmp_path):
     assert d["light"] == "red"                                  # 整張訂單取最差
     sh = [ln for ln in d["lines"] if ln["name"] == "城市漫步-上海"][0]
     assert sh["need"] == 2 and sh["stock"] == 0 and sh["in_transit"] == 2
+
+
+def test_order_summary_groups_all_skus_into_one_row(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 3], ["城市漫步-上海", 5], ["城市漫步-京都", 0]]))
+    store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261201AAA111", "2026-12-01 09:00", "2026-12-20 23:59", "tangle-金屬款-銀色", 2],
+        ["261201AAA111", "2026-12-01 09:00", "2026-12-20 23:59", "城市漫步 - 上海", 1],
+        ["261201AAA111", "2026-12-01 09:00", "2026-12-20 23:59", "城市漫步 - 京都", 1],
+        ["261202BBB222", "2026-12-02 09:00", "2026-12-05 23:59", "tangle-金屬款-銀色", 1],
+    ]))
+    rows = store.order_summary_rows()
+    by = {r["order_no"]: r for r in rows}
+    assert len(rows) == 2                                  # 三列 SKU 併成一張訂單
+    one = by["261201AAA111"]
+    assert one["sku_count"] == 3 and one["total_qty"] == 4
+    assert one["light"] == "red" and one["shortage"] == 1    # 京都 0 庫存 → 缺 1 且無在途
+    assert one["light_text"] == "缺貨"
+    assert one["due_at"] == "2026-12-20 23:59"
+    # 過期最近的排最前面
+    assert rows[0]["order_no"] == "261202BBB222"
+    # 有在途 → 黃燈
+    store.add_purchase_line("蝦皮", "PO-77", _sku_id(store, "城市漫步-京都"), 1)
+    one = {r["order_no"]: r for r in store.order_summary_rows()}["261201AAA111"]
+    assert one["light"] == "yellow" and one["light_text"] == "等途補"
+
+
+def test_order_summary_all_sufficient_is_green(store, tmp_path):
+    store.import_inventory(make_xlsx(tmp_path / "inv.xlsx", [
+        ["品名SKU", "初始現貨數量"], ["金屬-銀", 10]]))
+    store.import_unallocated(_orders_xlsx(tmp_path / "u.xlsx", [
+        ["261203CCC333", "2026-12-03 09:00", "2026-12-25 23:59", "tangle-金屬款-銀色", 3]]))
+    row = store.order_summary_rows()[0]
+    assert row["light"] == "green" and row["light_text"] == "可出貨" and row["shortage"] == 0

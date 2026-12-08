@@ -1386,6 +1386,73 @@ class Store:
         self.conn.commit()
         return {"filled": filled}
 
+    KIND_PRIORITY = ("ALLOCATED", "PENDING", "PREORDER")
+
+    def order_summary_rows(self, kind: str | None = None) -> list[dict]:
+        """把同一張訂單的所有 SKU 併成一列，並判斷整張訂單的燈號。
+
+        綠＝這張訂單需要的 SKU 現有庫存都夠（可以出貨）
+        黃＝有 SKU 不夠，但在途可以補
+        紅＝有 SKU 不夠且沒有在途
+        排序：過期時間最接近的排最前面（沒有過期時間的排最後）。
+        """
+        stock = {int(r["id"]): int(r["stock"] or 0) for r in self.overview()}
+        transit = self._in_transit()
+        per = {}
+        for r in self.conn.execute(
+                "SELECT o.order_no, o.sku_id, o.kind, SUM(o.qty) qty,"
+                "       MAX(o.placed_at) placed_at, MAX(o.due_at) due_at,"
+                "       MAX(o.dates_estimated) est, s.code, s.name"
+                "  FROM orders o LEFT JOIN sku s ON s.id=o.sku_id"
+                " WHERE o.kind IN ('ALLOCATED','PENDING','PREORDER')"
+                " GROUP BY o.order_no, o.sku_id"):
+            entry = per.setdefault(r["order_no"], {
+                "order_no": r["order_no"], "kinds": set(), "items": [],
+                "placed_at": "", "due_at": "", "est": False})
+            entry["kinds"].add(r["kind"])
+            entry["placed_at"] = max(entry["placed_at"], r["placed_at"] or "")
+            # 同一張訂單取「最近的」過期時間
+            due = r["due_at"] or ""
+            if due and (not entry["due_at"] or due < entry["due_at"]):
+                entry["due_at"] = due
+            entry["est"] = entry["est"] or bool(r["est"])
+            entry["items"].append({"sku_id": int(r["sku_id"]), "name": r["name"] or "",
+                                   "code": r["code"] or "", "need": int(r["qty"] or 0)})
+
+        out = []
+        for order_no, e in per.items():
+            order_kind = next((k for k in self.KIND_PRIORITY if k in e["kinds"]), "PENDING")
+            if kind and kind not in e["kinds"]:
+                continue
+            worst = "green"
+            short = 0
+            for item in e["items"]:
+                sid = item["sku_id"]
+                have = stock.get(sid, 0)
+                way = int(transit.get(sid, 0))
+                item["stock"], item["in_transit"] = have, way
+                if have < item["need"]:
+                    short += item["need"] - have
+                    if have + way >= item["need"]:
+                        worst = "yellow" if worst == "green" else worst
+                    else:
+                        worst = "red"
+            names = "、".join(i["name"] for i in e["items"][:2])
+            if len(e["items"]) > 2:
+                names += f"…等 {len(e['items'])} 種"
+            out.append({
+                "order_no": order_no, "kind": order_kind,
+                "kind_text": ORDER_KIND_TEXT.get(order_kind, order_kind),
+                "sku_count": len(e["items"]), "total_qty": sum(i["need"] for i in e["items"]),
+                "sku_brief": names, "shortage": short,
+                "light": worst,
+                "light_text": {"green": "可出貨", "yellow": "等途補", "red": "缺貨"}[worst],
+                "placed_at": e["placed_at"], "due_at": e["due_at"], "est": e["est"],
+            })
+        out.sort(key=lambda r: (not r["due_at"], r["due_at"] or "",
+                                not r["placed_at"], r["placed_at"] or "", r["order_no"]))
+        return out
+
     def backfill_order_dates(self, mapping: dict) -> dict:
         """把 {訂單號: (成立時間, 過期時間)} 補進缺時間的訂單列（不覆蓋已有值）。"""
         filled = 0
