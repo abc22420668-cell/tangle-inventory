@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 from . import dialogs, excelio
+from .version import APP_TITLE, APP_VERSION
 from .db import now_str
 from . import keyblob
 from .cloud import CloudSync
@@ -207,7 +208,8 @@ class MainWindow(tk.Tk):
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._img_q: queue.Queue = queue.Queue()
         self._prefetching = False
-        self.title("Tangle 庫存／採購管理系統 v1.6.2")
+        self.title(f"{APP_TITLE} v{APP_VERSION}")
+        self.update_info: dict | None = None
         self.geometry("1400x860")
         self.minsize(1200, 720)
         style = ttk.Style(self)
@@ -231,6 +233,7 @@ class MainWindow(tk.Tk):
         self.after(400, self._startup_sync)
         self.start_image_prefetch()
         self.after(700, self._poll_images)
+        self.after(4000, lambda: self.act_check_update(silent=True))
 
     # ------------------------------------------------------------ 版面
     def _build_menu(self):
@@ -256,6 +259,7 @@ class MainWindow(tk.Tk):
         setting_menu.add_command(label="重新輸入共用密碼…", command=self.act_cloud_relogin)
         m.add_cascade(label="設定", menu=setting_menu)
         help_menu = tk.Menu(m, tearoff=0)
+        help_menu.add_command(label="檢查更新…", command=self.act_check_update)
         help_menu.add_command(label="使用說明", command=self.act_help)
         help_menu.add_command(label="關於", command=self.act_about)
         m.add_cascade(label="說明", menu=help_menu)
@@ -283,6 +287,9 @@ class MainWindow(tk.Tk):
         ttk.Button(bar, text="匯出 Excel 報表", command=self.act_export_all).pack(side="left", padx=4)
         ttk.Button(bar, text="重新整理", command=self.refresh_all).pack(side="left", padx=4)
         ttk.Button(bar, text="抓取 SKU 圖片", command=self.start_image_prefetch).pack(side="left", padx=4)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+        self.update_btn = ttk.Button(bar, text="系統更新", command=self.act_check_update)
+        self.update_btn.pack(side="left", padx=4)
 
     def _build_notebook(self):
         self.nb = ttk.Notebook(self)
@@ -1443,6 +1450,46 @@ class MainWindow(tk.Tk):
             pass
         self.destroy()
 
+    def act_check_update(self, silent: bool = False):
+        """檢查 GitHub Releases 是否有新版本；silent=True 時只在有新版本時提示。"""
+        import threading
+        from . import update as upd
+
+        def work():
+            try:
+                info = upd.check_latest(APP_VERSION)
+            except Exception as exc:                   # noqa: BLE001
+                if not silent:
+                    self.after(0, lambda: messagebox.showwarning(
+                        "檢查更新", f"無法檢查更新：{exc}\n\n（可能是網路或 GitHub 暫時無法連線）",
+                        parent=self))
+                return
+            self.after(0, lambda: self._on_update_checked(info, silent))
+
+        if not silent:
+            self.status_var.set("正在檢查更新…")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_checked(self, info: dict, silent: bool):
+        from . import update as upd
+        self.update_info = info
+        try:
+            if info.get("newer"):
+                self.update_btn.configure(text=f"系統更新（有新版 {info['latest']}）")
+                self.status_var.set(f"有新版本 {info['latest']} —— 按「系統更新」即可更新")
+                if silent:
+                    dialogs.UpdateDialog(self, info).show()
+            else:
+                self.update_btn.configure(text="系統更新")
+                if not silent:
+                    self.status_var.set("已是最新版本")
+                    messagebox.showinfo("檢查更新",
+                                        f"目前版本 v{APP_VERSION} 已經是最新版本。", parent=self)
+                else:
+                    self.status_var.set(f"就緒（v{APP_VERSION} 已是最新）")
+        except Exception:                              # noqa: BLE001
+            pass
+
     def act_help(self):
         messagebox.showinfo(
             "使用說明",
@@ -1474,7 +1521,7 @@ class MainWindow(tk.Tk):
         st = self.store.stats()
         messagebox.showinfo(
             "關於",
-            "Tangle 庫存／採購管理系統 v1.6.2\n\n"
+            f"{APP_TITLE} v{APP_VERSION}\n\n"
             f"資料庫：{self.db_path}\n"
             f"SKU {st['sku_count']} 筆｜訂單明細 已安排 {st['orders_allocated']}／未安排 {st['orders_pending']}／預購 {st['orders_preorder']} 筆\n\n"
             "本程式只依你匯入的 Excel 計算，不會自行產生數字。")

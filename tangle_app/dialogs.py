@@ -867,6 +867,130 @@ class MergeSkuDialog(BaseDialog):
         self.destroy()
 
 
+class UpdateDialog(BaseDialog):
+    """檢查／下載／安裝更新。"""
+
+    def __init__(self, master, info: dict, on_done=None):
+        from . import update as upd
+        super().__init__(master, "系統更新", "720x520")
+        self.make_footer()
+        self._center()
+        self.info = info
+        self.on_done = on_done
+        self._busy = False
+
+        head = ttk.Frame(self, padding=(16, 12))
+        head.pack(fill="x")
+        newer = info.get("newer")
+        ttk.Label(head, text="有新版本可以更新" if newer else "目前已經是最新版本",
+                  font=("", 13, "bold")).pack(anchor="w")
+        ttk.Label(head, foreground="#555", text=(
+            f"目前版本：{info.get('current', '')}　→　最新版本：{info.get('latest', '')}"
+            + (f"　（發佈 {str(info.get('published') or '')[:10]}）" if info.get("published") else "")
+        )).pack(anchor="w", pady=(4, 0))
+
+        ttk.Label(self, text="這次更新內容", font=("", 10, "bold")).pack(anchor="w", padx=16)
+        box = ttk.Frame(self, padding=(16, 4))
+        box.pack(fill="both", expand=True)
+        self.text = tk.Text(box, height=10, wrap="word", relief="solid", borderwidth=1)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.text.insert("1.0", (info.get("notes") or "（這個版本沒有提供更新說明）").strip())
+        self.text.configure(state="disabled")
+
+        prog = ttk.Frame(self, padding=(16, 6))
+        prog.pack(fill="x")
+        self.progress = ttk.Progressbar(prog, mode="determinate", maximum=100)
+        self.progress.pack(fill="x")
+        self.state_var = tk.StringVar(value="")
+        ttk.Label(prog, textvariable=self.state_var, foreground="#555").pack(anchor="w", pady=(4, 0))
+
+        bar = self.footer
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        self.go_btn = ttk.Button(bar, text="立即下載並更新", command=self._start)
+        self.go_btn.pack(side="right", padx=8)
+        if not newer:
+            self.go_btn.state(["disabled"])
+            self.state_var.set("目前使用的就是最新版本，不需要更新。")
+        elif upd.install_dir() is None:
+            self.go_btn.state(["disabled"])
+            self.state_var.set("（目前是從原始碼執行，只能手動下載新版本。）")
+
+    # ---- 下載 ------------------------------------------------------
+    def _start(self):
+        from . import update as upd
+        if self._busy:
+            return
+        target = upd.install_dir()
+        if target is None:
+            messagebox.showinfo("系統更新", "目前是開發模式（從原始碼執行），請手動下載新版本。",
+                                parent=self)
+            return
+        self._busy = True
+        self.go_btn.state(["disabled"])
+        self.state_var.set("正在下載…")
+        self.progress.configure(value=0)
+        self.after(50, lambda: self._download_worker(target))
+
+    def _download_worker(self, target: str):
+        import tempfile
+        from . import update as upd
+        dest = os.path.join(tempfile.gettempdir(), f"tangle_update_dl_{os.getpid()}.zip")
+
+        def progress(done, total):
+            pct = (done * 100.0 / total) if total else 0
+            self.after(0, lambda: (self.progress.configure(value=pct),
+                                   self.state_var.set(
+                                       f"下載中… {done/1048576:.1f} / {total/1048576:.1f} MB"
+                                       if total else f"下載中… {done/1048576:.1f} MB")))
+
+        try:
+            upd.download(self.info["url"], dest, progress=progress)
+            if not upd.verify_zip(dest):
+                raise RuntimeError("下載的檔案不完整或格式不對。")
+            self.after(0, lambda: self.state_var.set("下載完成，正在準備更新…"))
+            src = upd.stage(dest, self.info["latest"])
+            script = upd.write_apply_script(src, target)
+            self.after(0, lambda: self._ready(script))
+        except Exception as exc:                      # noqa: BLE001
+            msg = str(exc)
+            self.after(0, lambda: self._failed(msg))
+
+    def _ready(self, script: str):
+        from . import update as upd
+        self._busy = False
+        self.progress.configure(value=100)
+        self.state_var.set("準備完成。按「立即重新啟動」會關閉程式、更新後自動重開。")
+        self.go_btn.configure(text="立即重新啟動並更新", command=lambda: self._relaunch(script))
+        self.go_btn.state(["!disabled"])
+
+    def _relaunch(self, script: str):
+        from . import update as upd
+        if not messagebox.askyesno(
+                "系統更新",
+                "程式會先關閉，更新完成後自動重新開啟。\n"
+                "（資料庫在 AppData，不會受影響）\n\n現在重新啟動嗎？", parent=self):
+            return
+        try:
+            upd.run_apply_script(script)
+        except Exception as exc:                      # noqa: BLE001
+            messagebox.showerror("系統更新", f"無法啟動更新程序：{exc}", parent=self)
+            return
+        if self.on_done:
+            self.on_done()
+        root = self.winfo_toplevel()
+        root.destroy()
+
+    def _failed(self, msg: str):
+        self._busy = False
+        self.go_btn.state(["!disabled"])
+        self.state_var.set(f"更新失敗：{msg}")
+        messagebox.showerror("系統更新", f"更新失敗：{msg}\n\n請稍後再試，或直接到 GitHub Releases 下載。",
+                             parent=self)
+
+
 class NewSkuDialog(BaseDialog):
     """在新增採購單時，直接建立一個資料庫裡還沒有的 SKU。"""
 
