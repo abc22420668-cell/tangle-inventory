@@ -328,6 +328,7 @@
     $('bindPanel').hidden = true;
     $('resultCard').hidden = false;
     var img = $('resImg');
+    img.referrerPolicy = 'no-referrer';       // 蝦皮圖床會擋外站 Referer
     img.onerror = function () { img.onerror = null; img.src = PLACEHOLDER; };
     img.src = sku.image_url || PLACEHOLDER;
     $('resName').textContent = sku.name;
@@ -397,7 +398,7 @@
     }
     el.innerHTML = list.map(function (s) {
       return '<div class="bind-item" data-code="' + esc(s.code) + '">' +
-        '<img src="' + esc(s.image_url || PLACEHOLDER) + '" onerror="this.src=\'' + PLACEHOLDER + '\'">' +
+        '<img src="' + esc(s.image_url || PLACEHOLDER) + '" referrerpolicy="no-referrer" onerror="this.src=\'' + PLACEHOLDER + '\'">' +
         '<div><div class="bi-name">' + esc(s.name) + '</div>' +
         '<div class="bi-meta">' + esc(s.code) + '｜' + esc(s.series || '—') + '｜庫存 ' + (Number(s.stock) || 0) + '</div></div></div>';
     }).join('');
@@ -438,7 +439,7 @@
             (diff > 0 ? '+' : '') + diff + '</span>';
         }
         return '<div class="line-item">' +
-          '<img src="' + esc(img) + '" onerror="this.src=\'' + PLACEHOLDER + '\'">' +
+          '<img src="' + esc(img) + '" referrerpolicy="no-referrer" onerror="this.src=\'' + PLACEHOLDER + '\'">' +
           '<div class="li-main"><div class="li-name">' + esc(l.name) + '</div>' +
           '<div class="li-meta">' + meta + (extra ? '｜差異' + extra : '') + '</div></div>' +
           '<div class="li-qty">' + (Number(l.qty) || 0) + '</div>' +
