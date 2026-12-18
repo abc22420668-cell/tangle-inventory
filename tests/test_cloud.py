@@ -55,13 +55,35 @@ class FakeGitHub:
                     return self._send(200, {"full_name": "acme/tangle-data", "private": True,
                                             "permissions": {"push": True}, "default_branch": "main"})
                 if "/contents/" in path:
-                    key = path.split("/contents/", 1)[1]
+                    key = path.split("/contents/", 1)[1].rstrip("/")
                     if key not in fake.files:
+                        # 目錄：回傳該前綴下的檔案清單（GitHub 的目錄列表）
+                        pref = key + "/"
+                        listing = [{"type": "file", "name": k[len(pref):], "path": k,
+                                    "sha": v[1], "size": len(v[0])}
+                                   for k, v in sorted(fake.files.items())
+                                   if k.startswith(pref) and "/" not in k[len(pref):]]
+                        if listing:
+                            return self._send(200, listing)
                         return self._send(404, {"message": "Not Found"})
                     data, sha = fake.files[key]
                     return self._send(200, {"sha": sha, "size": len(data),
                                             "content": base64.b64encode(data).decode()})
                 return self._send(404, {"message": "Not Found"})
+
+            def do_DELETE(self):
+                if not self._auth():
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                key = self.path.split("/contents/", 1)[1].rstrip("/")
+                cur = fake.files.get(key)
+                if not cur:
+                    return self._send(404, {"message": "Not Found"})
+                if body.get("sha") and body["sha"] != cur[1]:
+                    return self._send(409, {"message": "sha does not match"})
+                fake.files.pop(key, None)
+                return self._send(200, {"commit": {"sha": "d" * 40}})
 
             def do_PUT(self):
                 if not self._auth():
@@ -79,7 +101,8 @@ class FakeGitHub:
                 fake._counter += 1
                 sha = hashlib.sha1(data + str(fake._counter).encode()).hexdigest()
                 fake.files[key] = (data, sha)
-                fake.commits += 1
+                if key == "tangle.db":       # 只計資料庫的 commit（catalog.json 等不算）
+                    fake.commits += 1
                 return self._send(200, {"content": {"sha": sha}, "commit": {"sha": "c" * 40}})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -247,3 +270,74 @@ def test_keyblob_file_roundtrip(tmp_path):
     keyblob.save_blob(str(p), keyblob.make_blob("a/b", "main", "tok", "Passw0rdLong"))
     blob = keyblob.load_blob(str(p))
     assert keyblob.open_blob(blob, "Passw0rdLong")["token"] == "tok"
+
+
+# ---------------------------------------------------------------- 手機 App 上傳（inbox）
+def test_publish_catalog_written_after_push(gh, sync_factory):
+    a = sync_factory("a", "PC-A")
+    sid = a.store.create_sku("測試-條碼款A", brand="Tangle")
+    a.store.set_barcode("6901234567890", sid)
+    rep = a.push("A 上傳")
+    assert rep["action"] == "pushed"
+    assert "catalog.json" in gh.files                       # 手機目錄已同步
+    cat = json.loads(gh.files["catalog.json"][0].decode("utf-8"))
+    item = [s for s in cat["skus"] if s["name"] == "測試-條碼款A"][0]
+    assert item["barcodes"] == ["6901234567890"]
+
+
+def test_pull_inbox_applies_and_archives(gh, sync_factory):
+    a = sync_factory("a", "PC-A")
+    sid = a.store.create_sku("測試-手機入庫款", brand="Tangle")
+    a.store.set_barcode("6901234567890", sid)
+    a.acquire_lock()
+
+    payload = {"id": "phone-001", "kind": "RECEIVE", "operator": "員工A",
+               "device": "Pixel 7", "started_at": "2026-12-18 10:00:00",
+               "lines": [{"barcode": "6901234567890", "qty": 5,
+                          "ts": "2026-12-18 10:00:00"}]}
+    a.client.put("inbox/20261218_100000_phone-001.json",
+                 json.dumps(payload).encode("utf-8"), "手機上傳")
+
+    rep = a.pull_inbox()
+    assert rep["processed"] == 1 and not rep["errors"]
+    assert a.store.balance_of(sid) == 5
+    assert "inbox/20261218_100000_phone-001.json" not in gh.files
+    assert "inbox_done/20261218_100000_phone-001.json" in gh.files
+    # 再收一次：inbox 已空 → 不會重複套用
+    again = a.pull_inbox()
+    assert again["processed"] == 0
+    assert a.store.balance_of(sid) == 5
+
+
+def test_pull_inbox_bad_payload_moves_to_error(gh, sync_factory):
+    a = sync_factory("a", "PC-A")
+    a.acquire_lock()
+    a.client.put("inbox/broken.json", b"{not json", "壞檔")
+    rep = a.pull_inbox()
+    assert rep["processed"] == 0 and len(rep["errors"]) == 1
+    assert "inbox/broken.json" not in gh.files
+    assert "inbox_error/broken.json" in gh.files
+
+
+def test_startup_sync_processes_inbox_then_pushes(gh, sync_factory):
+    a = sync_factory("a", "PC-A")
+    sid = a.store.create_sku("測試-手機盤點款", brand="Tangle")
+    a.store.set_barcode("6909876543210", sid)
+    a.push("初始上傳")
+    gh.files.pop("lock.json", None)
+
+    payload = {"id": "phone-002", "kind": "STOCKTAKE", "operator": "員工B",
+               "started_at": "2026-12-18 15:00:00",
+               "lines": [{"barcode": "6909876543210", "qty": 3, "ts": "2026-12-18 15:00:00"}]}
+    a.client.put("inbox/st.json", json.dumps(payload).encode("utf-8"), "手機盤點")
+
+    rep = a.startup_sync()
+    assert rep["lock"] is True
+    assert rep["inbox"]["processed"] == 1
+    assert rep["push"]["action"] == "pushed"
+    assert a.store.balance_of(sid) == 3
+    # 雲端資料庫已是套用後的版本 → 另一台下載也看得到
+    b = sync_factory("b", "PC-B", db_name="b.db")
+    assert b.pull()["action"] == "pulled"
+    row = [r for r in b.store.overview() if r["name"] == "測試-手機盤點款"][0]
+    assert row["stock"] == 3

@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<title>Tangle 掃碼</title>
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <button id="btnBack" class="icon-btn" hidden aria-label="返回">‹</button>
+  <h1 id="title">Tangle 掃碼</h1>
+  <button id="btnHistory" class="icon-btn" aria-label="今日紀錄" title="今日紀錄">📋</button>
+  <button id="btnSettings" class="icon-btn" aria-label="設定" title="設定">⚙</button>
+</header>
+
+<main>
+  <!-- ================= 首頁 ================= -->
+  <section id="screen-home" class="screen active">
+    <div id="syncStatus" class="status">尚未下載商品目錄</div>
+    <button class="mode-btn receive" data-mode="RECEIVE">
+      <span class="mode-emoji">📦</span>
+      <span class="mode-text"><b>到貨入庫</b><small>掃條形碼 → 輸入新到數量 → 上傳</small></span>
+    </button>
+    <button class="mode-btn stocktake" data-mode="STOCKTAKE">
+      <span class="mode-emoji">🧮</span>
+      <span class="mode-text"><b>庫存盤點</b><small>掃條形碼 → 輸入盤點數量 → 上傳</small></span>
+    </button>
+    <div id="draftCard" class="card" hidden>
+      <div class="card-h">上次未完成的清單 <span id="draftInfo" class="muted"></span></div>
+      <div class="list-actions">
+        <button id="btnResumeDraft" class="primary">繼續這張清單</button>
+        <button id="btnDropDraft" class="ghost">丟掉它</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-h">今日紀錄 <span id="todayDate" class="muted"></span></div>
+      <div id="todayBody" class="muted">今天還沒有掃碼紀錄</div>
+    </div>
+  </section>
+
+  <!-- ================= 掃碼 ================= -->
+  <section id="screen-scan" class="screen">
+    <div id="scanModeChip" class="mode-chip RECEIVE">到貨入庫</div>
+    <div class="camera-wrap">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="scan-frame"></div>
+      <div id="camMsg" class="cam-msg"></div>
+    </div>
+    <div class="manual">
+      <input id="manualInput" inputmode="numeric" autocomplete="off" enterkeyhint="done" placeholder="或手動輸入條形碼／代碼">
+      <button id="manualBtn" class="ghost">查詢</button>
+    </div>
+
+    <div id="resultCard" class="card" hidden>
+      <div class="res-head">
+        <img id="resImg" class="res-img" alt="">
+        <div class="res-info">
+          <div id="resName" class="res-name"></div>
+          <div id="resMeta" class="res-meta"></div>
+          <div id="resStock" class="res-stock"></div>
+        </div>
+      </div>
+      <div class="qty-row">
+        <button id="qtyMinus" class="qty-btn">−</button>
+        <input id="qtyInput" inputmode="numeric" value="1">
+        <button id="qtyPlus" class="qty-btn">＋</button>
+        <button id="addBtn" class="primary">加入清單</button>
+      </div>
+      <div id="resNote" class="muted"></div>
+    </div>
+
+    <div id="bindPanel" class="card" hidden>
+      <div class="card-h">條形碼 <span id="bindCode"></span> 還沒有對應 SKU</div>
+      <input id="bindSearch" placeholder="輸入 SKU 名稱／代碼／系列來找" autocomplete="off">
+      <div id="bindList" class="bind-list"></div>
+      <div class="muted" id="bindHint">選一個 SKU，之後這個條形碼就會自動對應（會同步回電腦）。</div>
+    </div>
+
+    <div class="bottom-bar">
+      <span id="scanCount" class="muted">已掃 0 筆／0 件</span>
+      <button id="btnOpenList" class="primary">看清單</button>
+    </div>
+  </section>
+
+  <!-- ================= 清單／完成 ================= -->
+  <section id="screen-list" class="screen">
+    <div class="card-h" id="listTitle">入庫清單</div>
+    <div id="uploadResult"></div>
+    <div id="listBody"></div>
+    <div class="list-total" id="listTotal"></div>
+    <div class="list-actions">
+      <button id="btnUpload" class="primary big">完成並上傳到雲端</button>
+      <button id="btnBackScan" class="ghost">繼續掃碼</button>
+    </div>
+  </section>
+
+  <!-- ================= 今日紀錄 ================= -->
+  <section id="screen-history" class="screen">
+    <div class="card">
+      <div class="card-h">今日匯總（依系列排序）</div>
+      <div id="histSummary" class="muted">今天還沒有紀錄</div>
+    </div>
+    <div id="histList"></div>
+  </section>
+
+  <!-- ================= 設定 ================= -->
+  <section id="screen-settings" class="screen">
+    <label class="field">資料 repo（owner/name）
+      <input id="cfgRepo" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <label class="field">分支
+      <input id="cfgBranch" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <label class="field">存取 Token（電腦端「手機 App 設定…」可複製）
+      <input id="cfgToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <label class="field">操作人（員工名字，會寫進紀錄）
+      <input id="cfgOperator" autocomplete="off">
+    </label>
+    <div class="btn-col">
+      <button id="btnSaveCfg" class="primary">儲存</button>
+      <button id="btnTestCfg" class="ghost">儲存並下載商品目錄</button>
+    </div>
+    <div id="cfgStatus" class="muted" style="margin-top:10px"></div>
+    <p class="muted" style="margin-top:16px;line-height:1.5">
+      這個 App 只讀「商品目錄」與上傳「入庫／盤點清單」，不會直接改資料庫。<br>
+      電腦端（Tangle 庫存管理系統）開著時每分鐘會自動收取上傳的內容並套用、上傳雲端。
+    </p>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script src="logic.js"></script>
+<script src="vendor/zxing.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

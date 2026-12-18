@@ -24,6 +24,8 @@ HEADER_HINTS: list[tuple[str, list[str]]] = [
                  "现有数量", "現有數量", "盘点数", "盤點數", "实盘数", "實盤數"]),
     ("ts", ["盘点时间", "盤點時間", "盘点日期", "盤點日期", "时间", "時間", "日期"]),
     ("image", ["图片链接", "圖片鏈接", "图片", "圖片", "imageurl", "image"]),
+    ("barcode", ["商品条形码", "商品條形碼", "条形码", "條形碼", "条码", "條碼", "barcode", "ean13",
+                 "ean", "upc"]),
     ("qty", ["数量", "數量", "件数", "件數", "qty"]),
     ("sku", ["商品sku", "品名sku", "sku名称", "sku名稱", "sku", "商品编号", "商品編號", "卖家sku"]),
     ("name", ["品名", "名称", "名稱", "商品名称", "商品名稱"]),
@@ -32,7 +34,7 @@ HEADER_HINTS: list[tuple[str, list[str]]] = [
 FIELD_LABEL = {
     "order_no": "訂單號", "consolidation": "集運單號", "counted": "盤點數量",
     "ts": "日期時間", "image": "圖片鏈接", "qty": "數量", "sku": "SKU", "name": "品名SKU",
-    "placed_at": "訂單成立時間", "due_at": "訂單過期時間",
+    "placed_at": "訂單成立時間", "due_at": "訂單過期時間", "barcode": "條形碼",
 }
 
 

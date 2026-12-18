@@ -1,0 +1,16 @@
+{
+  "name": "Tangle 掃碼（入貨入庫／庫存盤點）",
+  "short_name": "Tangle 掃碼",
+  "description": "手機掃商品條形碼，做出貨入庫與庫存盤點並上傳雲端",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f6f8",
+  "theme_color": "#0f766e",
+  "lang": "zh-Hant",
+  "icons": [
+    {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}

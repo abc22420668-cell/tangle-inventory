@@ -34,6 +34,10 @@ from .db import TZ, now_str
 API = "https://api.github.com"
 LOCK_PATH = "lock.json"
 DB_PATH = "tangle.db"
+CATALOG_PATH = "catalog.json"      # 手機 App 目錄（SKU／條碼／圖片／現有庫存）
+INBOX_DIR = "inbox"                # 手機上傳待處理
+INBOX_DONE = "inbox_done"          # 已套用的手機上傳（歸檔）
+INBOX_ERROR = "inbox_error"        # 無法解析的手機上傳
 LOCK_TTL_MIN = 45
 MACHINE = socket.gethostname()
 
@@ -104,6 +108,16 @@ class GitHubClient:
         url = f"{self._contents_url(path)}?ref={self.branch}"
         info = self._request("GET", url)
         return info["sha"] if info else None
+
+    def list_dir(self, path: str) -> list[dict]:
+        """列出目錄內容；不存在或空目錄回傳 []。"""
+        url = f"{self._contents_url(path)}?ref={self.branch}"
+        info = self._request("GET", url)
+        return [x for x in info if isinstance(x, dict)] if isinstance(info, list) else []
+
+    def delete(self, path: str, sha: str, message: str) -> dict:
+        payload = {"message": message, "branch": self.branch, "sha": sha}
+        return self._request("DELETE", self._contents_url(path), payload)
 
     def put(self, path: str, content: bytes, message: str, sha: str | None = None) -> dict:
         payload = {"message": message, "branch": self.branch,
@@ -416,6 +430,10 @@ class CloudSync:
             self.cfg["local_fp"] = self._fingerprint()
             self.save_config(last_sha=new_sha, local_fp=self.cfg["local_fp"])
             self.last_error = None
+            try:                      # 順便把庫存／條碼目錄給手機 App
+                self.publish_catalog()
+            except Exception:
+                pass
             return {"action": "pushed", "sha": new_sha, "bytes": len(data),
                     "commit": result["commit"]["sha"][:8]}
 
@@ -437,6 +455,85 @@ class CloudSync:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------------------------------------------------------------- 手機 App 同步
+    def publish_catalog(self) -> dict:
+        """把「手機 App 目錄」（SKU／條碼／圖片／現有庫存）寫到資料 repo。
+
+        手機端只需要這一個檔就能掃碼查 SKU；資料庫本身仍只有辦公室端可寫。
+        """
+        if not self.enabled or self.readonly or not self.client:
+            return {"action": "none"}
+        data = json.dumps(self.store.catalog_payload(), ensure_ascii=False).encode("utf-8")
+        try:
+            sha = self.client.get_sha(CATALOG_PATH)
+            self.client.put(CATALOG_PATH, data, "catalog: 更新手機 App 目錄（SKU／條碼／庫存）", sha)
+            return {"action": "published", "bytes": len(data)}
+        except Exception as exc:  # noqa: BLE001
+            return {"action": "error", "reason": str(exc)}
+
+    def pull_inbox(self) -> dict:
+        """收取手機 App 上傳的作業檔（inbox/*.json）→ 套用到庫存 → 歸檔到 inbox_done/。
+
+        手機端不改資料庫（SQLite 無法合併兩個寫入端），只把「一次入庫／盤點」寫成一個
+        JSON 檔放進 inbox/；這裡逐檔套用（以 session id 去重），再上傳資料庫。
+        """
+        if not self.enabled or not self.client:
+            return {"action": "none", "processed": 0}
+        if self.readonly:
+            return {"action": "blocked", "processed": 0}
+        items = self.client.list_dir(INBOX_DIR)
+        files = sorted((x for x in items
+                        if x.get("type") == "file" and str(x.get("name", "")).endswith(".json")),
+                       key=lambda x: x.get("name", ""))
+        out = {"action": "ok", "processed": 0, "sessions": [], "errors": []}
+        for it in files:
+            name = it["name"]
+            try:
+                info = self.client.get(f"{INBOX_DIR}/{name}")
+                if not info:
+                    continue
+                payload = json.loads(info["content"].decode("utf-8"))
+                rep = self.store.apply_mobile_session(payload)
+                self.client.put(f"{INBOX_DONE}/{name}", info["content"],
+                                f"mobile: 歸檔手機上傳 {name}")
+                self.client.delete(f"{INBOX_DIR}/{name}", info["sha"], f"mobile: 已套用 {name}")
+                out["processed"] += 1
+                out["sessions"].append(rep)
+            except Exception as exc:  # noqa: BLE001
+                out["errors"].append({"file": name, "error": str(exc)})
+                try:                  # 壞檔移到 inbox_error/，避免卡住後面的上傳
+                    info = self.client.get(f"{INBOX_DIR}/{name}")
+                    if info:
+                        self.client.put(f"{INBOX_ERROR}/{name}", info["content"],
+                                        f"mobile: 無法套用，移到錯誤區 {name}")
+                        self.client.delete(f"{INBOX_DIR}/{name}", info["sha"],
+                                           f"mobile: 移至錯誤區 {name}")
+                except Exception:
+                    pass
+        return out
+
+    def sync_mobile_async(self, on_done=None) -> bool:
+        """（背景）檢查手機上傳：有新檔就套用 → 上傳資料庫 → 更新目錄。"""
+        if not self.enabled or self.readonly:
+            return False
+
+        def work():
+            try:
+                rep = self.pull_inbox()
+                if rep.get("processed"):
+                    rep["push"] = self.push("mobile: 手機掃碼入庫／盤點")
+                    self.publish_catalog()
+            except Exception as exc:  # noqa: BLE001
+                rep = {"action": "error", "reason": str(exc), "processed": 0}
+            if on_done:
+                try:
+                    on_done(rep)
+                except Exception:
+                    pass
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
     def startup_sync(self) -> dict:
         """開程式時：先下載遠端最新，再取得編輯鎖。"""
         if not self.enabled:
@@ -452,6 +549,15 @@ class CloudSync:
         except Exception as exc:
             self.last_error = str(exc)
             out["lock"] = False
+        if out.get("lock") and not self.readonly:
+            try:
+                inbox = self.pull_inbox()
+                out["inbox"] = inbox
+                if inbox.get("processed"):
+                    out["push"] = self.push("mobile: 手機掃碼入庫／盤點")
+                self.publish_catalog()
+            except Exception as exc:  # noqa: BLE001
+                out["inbox"] = {"action": "error", "reason": str(exc), "processed": 0}
         return out
 
     def close(self):

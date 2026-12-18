@@ -156,6 +156,47 @@ CREATE TABLE IF NOT EXISTS ignore_sku (
     reason     TEXT,
     created_at TEXT NOT NULL
 );
+
+-- 商品條形碼 ↔ SKU（一個 SKU 可有多個條碼；一個條碼只屬於一個 SKU）
+CREATE TABLE IF NOT EXISTS sku_barcode (
+    code       TEXT PRIMARY KEY,      -- EAN-13 / Code128 等正規化後的條碼
+    sku_id     INTEGER NOT NULL REFERENCES sku(id) ON DELETE CASCADE,
+    note       TEXT,
+    source     TEXT NOT NULL DEFAULT 'manual',   -- manual / import / mobile
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_barcode_sku ON sku_barcode(sku_id);
+
+-- 手機 App 上傳的作業（一次「完成」＝一筆）：用 id 去重，重複上傳不會重複扣帳
+CREATE TABLE IF NOT EXISTS mobile_session (
+    id         TEXT PRIMARY KEY,      -- 手機產生的 UUID
+    kind       TEXT NOT NULL,         -- RECEIVE(到貨入庫) / STOCKTAKE(庫存盤點)
+    operator   TEXT,
+    device     TEXT,
+    started_at TEXT,
+    lines      INTEGER NOT NULL DEFAULT 0,
+    total_qty  INTEGER NOT NULL DEFAULT 0,
+    payload    TEXT,                  -- 原始 JSON，留存可追溯
+    applied_at TEXT NOT NULL
+);
+
+-- 手機每一條掃碼明細（入庫／盤點日誌）
+CREATE TABLE IF NOT EXISTS mobile_line (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts         TEXT NOT NULL,
+    kind       TEXT NOT NULL,         -- RECEIVE / STOCKTAKE
+    sku_id     INTEGER NOT NULL REFERENCES sku(id),
+    barcode    TEXT,
+    qty        INTEGER NOT NULL,      -- RECEIVE：入庫數；STOCKTAKE：盤點實數
+    book       INTEGER,               -- STOCKTAKE：盤點當下帳面數
+    diff       INTEGER,               -- STOCKTAKE：差異（盤點 − 帳面）
+    operator   TEXT,
+    device     TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mline_ts ON mobile_line(ts, id);
+CREATE INDEX IF NOT EXISTS idx_mline_sku ON mobile_line(sku_id);
 """
 
 

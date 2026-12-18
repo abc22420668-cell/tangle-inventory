@@ -1354,3 +1354,203 @@ class ConsolidationDialog(BaseDialog):
             f"已包含 {rep['po_count']} 張採購訂單、{rep['lines']} 筆明細。\n\n"
             "回到採購頁點「到貨」，這張集運單的數量就會加進現有庫存。", parent=self)
         self.destroy()
+
+
+class BarcodeDialog(BaseDialog):
+    """商品條形碼管理：SKU ↔ 條形碼對照（手動輸入／掃描槍／匯入 Excel）。"""
+
+    def __init__(self, master, store):
+        super().__init__(master, "條形碼管理（SKU ↔ 商品條碼）", "940x640")
+        from .ui import DataTable
+        self.store = store
+        self.changed = False
+        self._current: dict | None = None
+        self.make_footer()
+
+        ttk.Label(
+            self, justify="left", foreground="#444", wraplength=880, padding=(12, 8, 12, 2),
+            text=("① 在上表選一個 SKU（可用搜尋）→ ② 在「條形碼」欄用掃描槍掃一次（或手動貼上條碼）→ ③ 按「綁定到所選 SKU」。\n"
+                  "同一個 SKU 可以綁多個條碼；一個條碼只會屬於一個 SKU（改綁會提示原來的 SKU）。\n"
+                  "也可以按「匯入條碼 Excel…」一次匯入（要有「條碼」欄 ＋ 「SKU 代碼」或「品名」欄）。"),
+        ).pack(fill="x")
+
+        top = ttk.Frame(self, padding=(12, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="搜尋").pack(side="left")
+        self.search_var = tk.StringVar()
+        ent = ttk.Entry(top, textvariable=self.search_var, width=30)
+        ent.pack(side="left", padx=6)
+        self.search_var.trace_add("write", lambda *_: self._fill())
+        self.count_var = tk.StringVar()
+        ttk.Label(top, textvariable=self.count_var, foreground="#666").pack(side="right")
+
+        cols = [("code", "代碼", 70, "center"), ("name", "SKU 名稱", 230, "w"),
+                ("series", "系列", 110, "w"), ("barcode", "條形碼", 340, "w")]
+        self.table = DataTable(self, cols, height=13, on_select=self._on_select)
+        self.table.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+
+        edit = ttk.Frame(self, padding=(12, 6))
+        edit.pack(fill="x")
+        self.sel_var = tk.StringVar(value="（尚未選擇 SKU）")
+        ttk.Label(edit, textvariable=self.sel_var, width=30).pack(side="left")
+        ttk.Label(edit, text="條形碼").pack(side="left", padx=(6, 2))
+        self.bc_var = tk.StringVar()
+        self.bc_entry = ttk.Entry(edit, textvariable=self.bc_var, width=22)
+        self.bc_entry.pack(side="left")
+        self.bc_entry.bind("<Return>", lambda e: self._bind())
+        ttk.Button(edit, text="綁定到所選 SKU", command=self._bind).pack(side="left", padx=6)
+        ttk.Button(edit, text="移除所選 SKU 的條碼", command=self._unbind).pack(side="left", padx=2)
+
+        bar = self.footer
+        ttk.Button(bar, text="匯入條碼 Excel…", command=self._import).pack(side="left")
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        self._fill()
+
+    # ---------------------------------------------------------------- 資料
+    def _fill(self):
+        q = self.search_var.get().strip().lower()
+        rows = []
+        bound = 0
+        for s in self.store.overview():
+            bcs = self.store.barcodes_of(s["id"])
+            if bcs:
+                bound += 1
+            bc_text = ", ".join(bcs)
+            hay = f"{s['code']} {s['name']} {s['series']} {bc_text}".lower()
+            if q and q not in hay:
+                continue
+            rows.append({"iid": str(s["id"]), "id": s["id"], "code": s["code"], "name": s["name"],
+                         "series": s["series"], "barcode": bc_text or "（未綁定）"})
+        self.table.set_rows(rows)
+        self.count_var.set(f"SKU {len(self.store.overview())} 個，已綁條碼 {bound} 個")
+        if self._current:
+            self._select(str(self._current["id"]))
+
+    def _select(self, iid: str):
+        try:
+            self.table.tree.selection_set(iid)
+            self.table.tree.see(iid)
+        except Exception:
+            pass
+
+    def _on_select(self, row):
+        if not row:
+            return
+        self._current = row
+        bcs = self.store.barcodes_of(row["id"])
+        self.sel_var.set(f"{row['code']} {row['name']}（{len(bcs)} 個條碼）")
+        self.bc_var.set(bcs[0] if len(bcs) == 1 else "")
+        self.bc_entry.focus_set()
+
+    # ---------------------------------------------------------------- 動作
+    def _bind(self):
+        if not self._current:
+            messagebox.showinfo("先選 SKU", "請先在上表選一個 SKU。", parent=self)
+            return
+        try:
+            res = self.store.set_barcode(self.bc_var.get(), self._current["id"])
+        except ValueError as exc:
+            messagebox.showerror("條形碼", str(exc), parent=self)
+            return
+        self.changed = True
+        self._fill()
+        if res.get("moved_from"):
+            messagebox.showinfo("已改綁", f"條形碼 {res['barcode']} 原本屬於 {res['moved_from']}，\n"
+                                        f"已改綁到 {res['code']} {res['name']}。", parent=self)
+            self._current = None
+        else:
+            self.sel_var.set(f"{res['code']} {res['name']}（已綁定 {res['barcode']}）")
+
+    def _unbind(self):
+        if not self._current:
+            messagebox.showinfo("先選 SKU", "請先在上表選一個 SKU。", parent=self)
+            return
+        bcs = self.store.barcodes_of(self._current["id"])
+        if not bcs:
+            messagebox.showinfo("沒有條碼", "這個 SKU 目前沒有綁定條形碼。", parent=self)
+            return
+        if not messagebox.askyesno("移除條碼", f"移除 {self._current['code']} {self._current['name']} 的條碼？\n"
+                                            + "\n".join(bcs), parent=self):
+            return
+        for bc in bcs:
+            self.store.remove_barcode(bc)
+        self.changed = True
+        self._fill()
+
+    def _import(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            parent=self, title="選擇條碼檔",
+            filetypes=[("Excel／CSV", "*.xlsx *.xlsm *.csv"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        try:
+            rep = self.store.import_barcodes(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("匯入失敗", str(exc), parent=self)
+            return
+        if rep["added"]:
+            self.changed = True
+        msg = (f"讀到 {rep['rows']} 列\n成功綁定 {rep['added']} 個條形碼"
+               f"（其中 {rep['moved']} 個原本屬於別的 SKU，已改綁）\n"
+               f"找不到 SKU：{len(rep['unmatched'])} 列；條碼空白或太短：{len(rep['skipped'])} 列")
+        if rep["unmatched"]:
+            msg += "\n\n找不到 SKU（前 8 筆）：\n" + "\n".join(rep["unmatched"][:8])
+        messagebox.showinfo("匯入條碼", msg, parent=self)
+        self._fill()
+
+
+class MobileAppDialog(BaseDialog):
+    """手機掃碼 App（Android／Chrome）的網址與設定。"""
+
+    def __init__(self, master, cloud, url: str):
+        super().__init__(master, "手機掃碼 App（Android）設定", "780x560")
+        # 這個對話框用 grid 排版：底部列直接放最後一列（不使用 pack 的 make_footer）
+        self.footer = ttk.Frame(self, padding=(12, 8))
+        self.footer.grid(row=99, column=0, columnspan=3, sticky="ew")
+        self.columnconfigure(1, weight=1)
+        pad = {"padx": 12, "pady": 6}
+        ttk.Label(
+            self, justify="left", wraplength=740, foreground="#333",
+            text=("手機用 Chrome 打開下面的網址 → 選單「加到主畫面」就會變成 App；\n"
+                  "第一次打開要先在 App 的 ⚙ 設定貼上這台電腦的 Token（只存在手機裡）。\n"
+                  "手機上傳的入庫／盤點，這台電腦每分鐘會自動收回來並上傳雲端——所以電腦保持開著即可。\n"
+                  "掃到的條形碼若還沒對應 SKU，App 會請你選 SKU，之後自動建立條碼對照。"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", **pad)
+
+        self.url = url
+        token = (cloud.cfg.get("token") if cloud else "") or ""
+        repo = (cloud.cfg.get("repo") if cloud else "") or ""
+
+        ttk.Label(self, text="App 網址", font=("", 9, "bold")).grid(row=1, column=0, sticky="w", **pad)
+        url_var = tk.StringVar(value=url)
+        e1 = ttk.Entry(self, textvariable=url_var, width=62)
+        e1.grid(row=1, column=1, sticky="w", **pad)
+        ttk.Button(self, text="複製", command=lambda: self._copy(url, "網址已複製")).grid(row=1, column=2, padx=4)
+
+        ttk.Label(self, text="資料 repo", font=("", 9, "bold")).grid(row=2, column=0, sticky="w", **pad)
+        ttk.Label(self, text=repo or "（尚未設定雲端同步）").grid(row=2, column=1, sticky="w", padx=12)
+
+        ttk.Label(self, text="存取 Token", font=("", 9, "bold")).grid(row=3, column=0, sticky="w", **pad)
+        tok_var = tk.StringVar(value=token)
+        ent_tok = ttk.Entry(self, textvariable=tok_var, width=62, show="•")
+        ent_tok.grid(row=3, column=1, sticky="w", **pad)
+        ttk.Button(self, text="複製", command=lambda: self._copy(token, "Token 已複製")).grid(row=3, column=2, padx=4)
+        self.show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="顯示 Token", variable=self.show_var,
+                        command=lambda: ent_tok.configure(show="" if self.show_var.get() else "•"),
+                        ).grid(row=4, column=1, sticky="w", padx=12)
+
+        ttk.Label(
+            self, justify="left", foreground="#666", wraplength=740,
+            text="（Token 是「資料 repo」的 GitHub fine-grained PAT，權限只需 Contents: Read and write；\n"
+                 "只給員工在手機 App 上輸入一次即可。若日後換 Token，這裡會跟著更新。）",
+        ).grid(row=5, column=0, columnspan=3, sticky="w", **pad)
+
+        bar = self.footer
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+
+    def _copy(self, text: str, msg: str):
+        self.clipboard_clear()
+        self.clipboard_append(text or "")
+        messagebox.showinfo("已複製", msg, parent=self)

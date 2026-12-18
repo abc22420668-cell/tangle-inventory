@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections import defaultdict
 
@@ -1223,6 +1224,7 @@ class Store:
 
     def _ledger_sums(self) -> dict[int, dict]:
         out: dict[int, dict] = defaultdict(lambda: {"init_qty": 0, "alloc_qty": 0, "purchase_in": 0,
+                                                    "mobile_in": 0,
                                                     "stocktake_adj": 0, "adjust": 0, "shipped": 0})
         rows = self.conn.execute(
             "SELECT sku_id, kind, SUM(qty) q, SUM(delta) d FROM ledger GROUP BY sku_id, kind")
@@ -1234,6 +1236,8 @@ class Store:
                 d["alloc_qty"] = int(r["q"] or 0)
             elif r["kind"] == "PURCHASE_IN":
                 d["purchase_in"] = int(r["q"] or 0)
+            elif r["kind"] == "MOBILE_IN":
+                d["mobile_in"] = int(r["q"] or 0)
             elif r["kind"] == "STOCKTAKE":
                 d["stocktake_adj"] = int(r["d"] or 0)
             elif r["kind"] == "ADJUST":
@@ -1500,6 +1504,7 @@ class Store:
             agg = sums.get(sid, {})
             # 現有庫存 = 初始 + 到貨 + 盤點差異 ± 調整 − 已出貨（訂單已鎖不從這裡扣）
             stock_now = (agg.get("init_qty", 0) + agg.get("purchase_in", 0)
+                         + agg.get("mobile_in", 0)
                          + agg.get("stocktake_adj", 0) + agg.get("adjust", 0)
                          + agg.get("shipped", 0))
             locked = locked_map.get(sid, 0)
@@ -1523,6 +1528,7 @@ class Store:
                 "init_qty": agg.get("init_qty", 0),
                 "alloc_qty": agg.get("alloc_qty", 0),
                 "purchase_in": agg.get("purchase_in", 0),
+                "mobile_in": agg.get("mobile_in", 0),
                 "stocktake_adj": agg.get("stocktake_adj", 0), "adjust": agg.get("adjust", 0),
                 "shipped": shipped_q, "shipped_pending": shipped_pending_q,
                 "stock": stock_now, "locked": locked, "locked_all": locked_all,
@@ -1575,6 +1581,7 @@ class Store:
         for r in rows:
             d = dict(r)
             d["kind_text"] = {"INIT": "初始庫存", "ALLOC": "訂單已鎖", "PURCHASE_IN": "採購到貨",
+                              "MOBILE_IN": "手機入庫",
                               "STOCKTAKE": "盤點", "ADJUST": "手動調整",
                               "SHIP": "每日出貨"}.get(r["kind"], r["kind"])
             out.append(d)
@@ -1587,6 +1594,240 @@ class Store:
             " VALUES(?,?,'ADJUST',?,0,?,NULL,?,?)",
             (ts, sku_id, qty, "手動調整", note, ts))
         self.conn.commit()
+
+    # ------------------------------------------------------------ 條形碼
+    def barcodes_of(self, sku_id: int) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT code FROM sku_barcode WHERE sku_id=? ORDER BY code", (sku_id,)).fetchall()
+        return [r["code"] for r in rows]
+
+    def barcode_rows(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT b.code barcode, b.sku_id, b.source, s.code, s.name, s.series"
+            " FROM sku_barcode b JOIN sku s ON s.id=b.sku_id ORDER BY s.code, b.code").fetchall()
+        return [dict(r) for r in rows]
+
+    def sku_by_barcode(self, barcode: str) -> dict | None:
+        bc = nz.normalize_barcode(barcode)
+        if not bc:
+            return None
+        row = self.conn.execute(
+            "SELECT s.* FROM sku_barcode b JOIN sku s ON s.id=b.sku_id WHERE b.code=?",
+            (bc,)).fetchone()
+        return dict(row) if row else None
+
+    def set_barcode(self, barcode: str, sku_id: int, source: str = "manual",
+                    note: str | None = None) -> dict:
+        """把條形碼綁到 SKU（已屬於別的 SKU 時改綁並回報 moved_from）。"""
+        bc = nz.normalize_barcode(barcode)
+        if not bc:
+            raise ValueError("條形碼不可為空。")
+        if len(bc) < 4:
+            raise ValueError(f"條形碼太短，可能掃錯了：{barcode}")
+        sku = self.conn.execute("SELECT * FROM sku WHERE id=?", (sku_id,)).fetchone()
+        if sku is None:
+            raise ValueError("找不到 SKU。")
+        prev = self.conn.execute(
+            "SELECT b.sku_id, s.code FROM sku_barcode b JOIN sku s ON s.id=b.sku_id"
+            " WHERE b.code=?", (bc,)).fetchone()
+        moved_from = prev["code"] if (prev is not None and prev["sku_id"] != sku_id) else None
+        self.conn.execute(
+            "INSERT INTO sku_barcode(code, sku_id, note, source, created_at) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(code) DO UPDATE SET sku_id=excluded.sku_id,"
+            " note=COALESCE(excluded.note, sku_barcode.note), source=excluded.source",
+            (bc, sku_id, note, source, now_str()))
+        self.conn.commit()
+        return {"barcode": bc, "sku_id": sku_id, "code": sku["code"], "name": sku["name"],
+                "moved_from": moved_from}
+
+    def remove_barcode(self, barcode: str) -> bool:
+        bc = nz.normalize_barcode(barcode)
+        cur = self.conn.execute("DELETE FROM sku_barcode WHERE code=?", (bc,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def import_barcodes(self, path: str) -> dict:
+        """匯入「SKU ↔ 條形碼」對照檔（Excel／CSV）。
+
+        欄位：條碼（barcode／條碼／條形碼）＋ SKU（sku／代碼）或品名（name）。
+        SKU 欄先當代碼比對（T0008），不是代碼就當名稱／別名比對；找不到就列在 unmatched，不自動建 SKU。
+        """
+        sheet = read_sheet(path)
+        cols = sheet["columns"]
+        if "barcode" not in cols:
+            raise ValueError("條碼檔需要「條碼」欄位（標題列寫 barcode 或 條碼）。")
+        if "sku" not in cols and "name" not in cols:
+            raise ValueError("條碼檔需要 SKU 欄位（sku／代碼）或品名欄位（name）。")
+        added = moved = 0
+        unmatched: list[str] = []
+        skipped: list[str] = []
+        for rec in sheet["rows"]:
+            bc = nz.normalize_barcode(rec.get("barcode"))
+            if not bc or len(bc) < 4:
+                skipped.append(str(rec.get("barcode") or "(空白)"))
+                continue
+            sku_id = None
+            raw_sku = str(rec.get("sku") or "").strip()
+            if raw_sku:
+                row = self.conn.execute("SELECT id FROM sku WHERE code=?", (raw_sku.upper(),)).fetchone()
+                if row:
+                    sku_id = row["id"]
+            if sku_id is None:
+                raw_name = raw_sku or str(rec.get("name") or "").strip()
+                if raw_name:
+                    sku_id, _ = self.resolve_sku(raw_name, auto_create=False)
+            if sku_id is None:
+                unmatched.append(f"{bc} → {raw_sku or rec.get('name') or '?'}")
+                continue
+            res = self.set_barcode(bc, sku_id, source="import")
+            added += 1
+            if res.get("moved_from"):
+                moved += 1
+        return {"rows": len(sheet["rows"]), "added": added, "moved": moved,
+                "unmatched": unmatched, "skipped": skipped, "sheet": sheet}
+
+    # ------------------------------------------------------------ 手機掃碼（到貨入庫／庫存盤點）
+    def apply_mobile_session(self, payload: dict) -> dict:
+        """套用手機 App 上傳的一次作業。
+
+        payload：{id, kind: RECEIVE|STOCKTAKE, operator, device, started_at,
+                  lines:[{ts, barcode, code?, qty, bind?}]}
+        RECEIVE → ledger MOBILE_IN（+qty）；STOCKTAKE → ledger STOCKTAKE（盤點實數、算差異）。
+        以 id 去重：同一份上傳兩次只會套用一次。
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("手機上傳的內容格式錯誤。")
+        sid = str(payload.get("id") or "").strip()
+        kind = str(payload.get("kind") or "").strip().upper()
+        if not sid:
+            raise ValueError("手機紀錄缺少 id，無法去重。")
+        if kind not in ("RECEIVE", "STOCKTAKE"):
+            raise ValueError(f"不支援的手機紀錄類型：{kind or '(空白)'}")
+        if self.conn.execute("SELECT 1 FROM mobile_session WHERE id=?", (sid,)).fetchone():
+            return {"applied": 0, "duplicate": True, "session": sid, "kind": kind,
+                    "lines": [], "bindings": [], "unknown": []}
+        operator = str(payload.get("operator") or "").strip()[:60] or None
+        device = str(payload.get("device") or "").strip()[:120] or None
+        started = parse_dt(payload.get("started_at")) if payload.get("started_at") else now_str()
+        label_date = started[:10]
+        applied, unknown, bindings = [], [], []
+        for raw_line in (payload.get("lines") or []):
+            if not isinstance(raw_line, dict):
+                continue
+            bc = nz.normalize_barcode(raw_line.get("barcode"))
+            code = str(raw_line.get("code") or "").strip()
+            sku = self.sku_by_barcode(bc) if bc else None
+            if sku is None and code:
+                row = self.conn.execute("SELECT * FROM sku WHERE code=?", (code,)).fetchone()
+                sku = dict(row) if row else None
+            if sku is None:
+                unknown.append({"barcode": bc, "code": code, "reason": "找不到對應 SKU"})
+                continue
+            # 手機上第一次掃到未綁定的條碼、並指定了 SKU → 建立條碼對照
+            if bc and raw_line.get("bind") and self.sku_by_barcode(bc) is None:
+                self.set_barcode(bc, sku["id"], source="mobile")
+                bindings.append({"barcode": bc, "code": sku["code"], "name": sku["name"]})
+            try:
+                qty = int(raw_line.get("qty"))
+            except (TypeError, ValueError):
+                unknown.append({"barcode": bc, "code": sku["code"], "reason": "數量無效"})
+                continue
+            ts = parse_dt(raw_line.get("ts")) if raw_line.get("ts") else started
+            if kind == "RECEIVE":
+                if qty <= 0:
+                    continue
+                self.conn.execute(
+                    "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                    " VALUES(?,?,'MOBILE_IN',?,0,'手機入庫',NULL,?,?)",
+                    (ts, sku["id"], qty, f"手機入庫（{operator or '手機'}）", now_str()))
+                self.conn.execute(
+                    "INSERT INTO mobile_line(session_id,ts,kind,sku_id,barcode,qty,book,diff,"
+                    " operator,device,created_at) VALUES(?,?,'RECEIVE',?,?,?,NULL,NULL,?,?,?)",
+                    (sid, ts, sku["id"], bc or None, qty, operator, device, now_str()))
+                applied.append({"code": sku["code"], "name": sku["name"], "series": sku["series"] or "",
+                                "barcode": bc or None, "qty": qty, "ts": ts})
+            else:  # STOCKTAKE
+                if qty < 0:
+                    continue
+                book = self.balance_of(sku["id"])
+                diff = qty - book
+                self.conn.execute(
+                    "INSERT INTO ledger(ts,sku_id,kind,qty,delta,ref,batch_id,note,created_at)"
+                    " VALUES(?,?,'STOCKTAKE',?,?,?,NULL,?,?)",
+                    (ts, sku["id"], qty, diff, f"手機盤點 {label_date}",
+                     f"手機盤點（{operator or '手機'}）", now_str()))
+                self.conn.execute(
+                    "INSERT INTO mobile_line(session_id,ts,kind,sku_id,barcode,qty,book,diff,"
+                    " operator,device,created_at) VALUES(?,?,'STOCKTAKE',?,?,?,?,?,?,?,?)",
+                    (sid, ts, sku["id"], bc or None, qty, book, diff, operator, device, now_str()))
+                applied.append({"code": sku["code"], "name": sku["name"], "series": sku["series"] or "",
+                                "barcode": bc or None, "qty": qty, "book": book, "diff": diff, "ts": ts})
+        total_qty = sum(int(a["qty"]) for a in applied)
+        self.conn.execute(
+            "INSERT INTO mobile_session(id,kind,operator,device,started_at,lines,total_qty,"
+            " payload,applied_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (sid, kind, operator, device, started, len(applied), total_qty,
+             json.dumps(payload, ensure_ascii=False), now_str()))
+        self.conn.commit()
+        return {"applied": len(applied), "duplicate": False, "session": sid, "kind": kind,
+                "lines": applied, "bindings": bindings, "unknown": unknown}
+
+    def mobile_log(self, day: str | None = None, limit: int = 2000) -> list[dict]:
+        sql = ("SELECT m.id, m.session_id, m.ts, m.kind, m.barcode, m.qty, m.book, m.diff,"
+               " m.operator, m.device, s.id sku_id, s.code, s.name, s.series"
+               " FROM mobile_line m JOIN sku s ON s.id=m.sku_id")
+        params: list = []
+        if day:
+            sql += " WHERE substr(m.ts,1,10)=?"
+            params.append(day)
+        sql += " ORDER BY m.ts DESC, m.id DESC LIMIT ?"
+        params.append(int(limit))
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def mobile_summary(self, day: str | None = None) -> list[dict]:
+        """手機入庫／盤點匯總（依系列排序）。"""
+        day = day or now_str()[:10]
+        rows = self.conn.execute(
+            "SELECT COALESCE(NULLIF(s.series,''),'（未分類）') series,"
+            " SUM(CASE WHEN m.kind='RECEIVE' THEN m.qty ELSE 0 END) receive_qty,"
+            " COUNT(DISTINCT CASE WHEN m.kind='RECEIVE' THEN m.sku_id END) receive_skus,"
+            " COUNT(DISTINCT CASE WHEN m.kind='STOCKTAKE' THEN m.sku_id END) stocktake_skus,"
+            " SUM(CASE WHEN m.kind='STOCKTAKE' THEN m.qty ELSE 0 END) stocktake_qty,"
+            " SUM(CASE WHEN m.kind='STOCKTAKE' THEN m.diff ELSE 0 END) stocktake_diff"
+            " FROM mobile_line m JOIN sku s ON s.id=m.sku_id"
+            " WHERE substr(m.ts,1,10)=? GROUP BY 1", (day,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            for k in ("receive_qty", "receive_skus", "stocktake_skus", "stocktake_qty", "stocktake_diff"):
+                d[k] = int(d[k] or 0)
+            out.append(d)
+        out.sort(key=lambda d: (d["series"] == "（未分類）", d["series"]))
+        return out
+
+    def mobile_sessions(self, limit: int = 200) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT id, kind, operator, device, started_at, lines, total_qty, applied_at"
+            " FROM mobile_session ORDER BY applied_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def catalog_payload(self) -> dict:
+        """手機 App 用目錄：SKU＋條碼＋圖片＋現有庫存。"""
+        bars: dict[int, list[str]] = defaultdict(list)
+        for r in self.conn.execute("SELECT sku_id, code FROM sku_barcode ORDER BY code"):
+            bars[r["sku_id"]].append(r["code"])
+        stocks = self.balances()
+        skus = []
+        for s in self.conn.execute("SELECT * FROM sku ORDER BY code").fetchall():
+            brand = s["brand"] if "brand" in s.keys() else ""
+            skus.append({
+                "code": s["code"], "name": s["name"], "series": s["series"] or "",
+                "brand": brand or "",
+                "barcodes": bars.get(s["id"], []),
+                "image_url": s["image_url"] or "",
+                "stock": int(stocks.get(s["id"], 0)),
+            })
+        return {"version": 1, "generated_at": now_str(), "skus": skus}
 
     def stats(self) -> dict:
         ov = self.overview()

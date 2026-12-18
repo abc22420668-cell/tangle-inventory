@@ -11,12 +11,13 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 from . import dialogs, excelio
-from .version import APP_TITLE, APP_VERSION
+from .version import APP_TITLE, APP_VERSION, MOBILE_APP_URL
 from .db import now_str
 from . import keyblob
 from .cloud import CloudSync
-from .dialogs import (CloudSettingsDialog, ImportPreviewDialog, PasswordDialog, PurchaseDialog,
-                      ShipmentResultDialog, SkuEditDialog, StocktakeDialog)
+from .dialogs import (BarcodeDialog, CloudSettingsDialog, ImportPreviewDialog, MobileAppDialog,
+                      PasswordDialog, PurchaseDialog, ShipmentResultDialog, SkuEditDialog,
+                      StocktakeDialog)
 from .images import ImageStore
 from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
 
@@ -299,11 +300,13 @@ class MainWindow(tk.Tk):
         self.tab_purchase = ttk.Frame(self.nb)
         self.tab_stocktake = ttk.Frame(self.nb)
         self.tab_orders = ttk.Frame(self.nb)
+        self.tab_mobile = ttk.Frame(self.nb)
         self.tab_mapping = ttk.Frame(self.nb)
         self.tab_batches = ttk.Frame(self.nb)
         for frame, title in ((self.tab_inventory, "SKU 庫存總覽"), (self.tab_need, "預購需求／採購建議"),
                              (self.tab_purchase, "採購單（集運單號）"), (self.tab_stocktake, "盤點與差異"),
-                             (self.tab_orders, "訂單明細"), (self.tab_mapping, "SKU 對照與設定"),
+                             (self.tab_orders, "訂單明細"), (self.tab_mobile, "手機掃碼（入庫／盤點）"),
+                             (self.tab_mapping, "SKU 對照與設定"),
                              (self.tab_batches, "匯入紀錄")):
             self.nb.add(frame, text=title)
         self._build_inventory_tab()
@@ -311,6 +314,7 @@ class MainWindow(tk.Tk):
         self._build_purchase_tab()
         self._build_stocktake_tab()
         self._build_orders_tab()
+        self._build_mobile_tab()
         self._build_mapping_tab()
         self._build_batches_tab()
 
@@ -670,6 +674,145 @@ class MainWindow(tk.Tk):
         self.stocktake_summary.set(f"盤點紀錄 {len(rows)} 筆／批次 {len(batches)} 次／有差異 {changed} 筆")
 
     # ------------------------------------------------------------ 訂單明細
+    # ------------------------------------------------------------ 手機掃碼（入庫／盤點）
+    def _build_mobile_tab(self):
+        top = ttk.Frame(self.tab_mobile, padding=(6, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="日期").pack(side="left")
+        self.mobile_day_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        ent = ttk.Entry(top, textvariable=self.mobile_day_var, width=11)
+        ent.pack(side="left", padx=(4, 8))
+        ent.bind("<Return>", lambda e: self.refresh_mobile())
+        ttk.Button(top, text="重新整理", command=self.refresh_mobile).pack(side="left", padx=3)
+        ttk.Button(top, text="立即檢查手機上傳", command=self.act_check_mobile).pack(side="left", padx=3)
+        ttk.Button(top, text="條碼管理…", command=self.act_barcode_manager).pack(side="left", padx=3)
+        ttk.Button(top, text="手機 App 設定…", command=self.act_mobile_app).pack(side="left", padx=3)
+        self.mobile_summary_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.mobile_summary_var, font=f(True)).pack(side="right", padx=8)
+
+        ttk.Label(self.tab_mobile, text="當日匯總（預設依系列排序；點欄位標題可改排序）",
+                  font=f(True), padding=(8, 2)).pack(anchor="w")
+        cols = [("series", "系列", 150, "w"),
+                ("receive_qty", "入庫件數", 90, "center"),
+                ("receive_skus", "入庫 SKU 數", 100, "center"),
+                ("stocktake_skus", "盤點 SKU 數", 100, "center"),
+                ("stocktake_qty", "盤點件數", 90, "center"),
+                ("stocktake_diff", "盤點差異", 90, "center")]
+        self.mobile_sum_table = DataTable(self.tab_mobile, cols, height=7)
+        self.mobile_sum_table.pack(fill="x", padx=6, pady=(0, 4))
+
+        ttk.Label(self.tab_mobile, text="庫存更新日誌（手機掃碼：到貨入庫／庫存盤點）",
+                  font=f(True), padding=(8, 2)).pack(anchor="w")
+        cols2 = [("ts", "時間", 150, "center"), ("kind_text", "類型", 90, "center"),
+                 ("barcode", "條形碼", 150, "w"), ("code", "代碼", 66, "center"),
+                 ("name", "SKU 名稱", 210, "w"), ("series", "系列", 100, "w"),
+                 ("qty", "數量", 62, "center"), ("book", "帳面", 62, "center"),
+                 ("diff", "差異", 62, "center"), ("operator", "操作人", 90, "w")]
+        self.mobile_log_table = DataTable(self.tab_mobile, cols2, height=12)
+        self.mobile_log_table.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def refresh_mobile(self):
+        day = (self.mobile_day_var.get() or "").strip()[:10]
+        self.mobile_sum_table.clear()
+        self.mobile_log_table.clear()
+        if not day:
+            self.mobile_summary_var.set("")
+            return
+        summ = self.store.mobile_summary(day)
+        log = self.store.mobile_log(day)
+        self.mobile_sum_table.set_rows([{
+            "iid": f"s-{r['series']}", "series": r["series"],
+            "receive_qty": r["receive_qty"], "receive_skus": r["receive_skus"],
+            "stocktake_skus": r["stocktake_skus"], "stocktake_qty": r["stocktake_qty"],
+            "stocktake_diff": f"{r['stocktake_diff']:+d}" if r["stocktake_diff"] else 0,
+            "tags": ("changed",) if r["stocktake_diff"] else (),
+        } for r in summ])
+        self.mobile_log_table.set_rows([{
+            "iid": str(r["id"]), "ts": r["ts"],
+            "kind_text": "到貨入庫" if r["kind"] == "RECEIVE" else "庫存盤點",
+            "barcode": r["barcode"] or "", "code": r["code"], "name": r["name"],
+            "series": r["series"] or "", "qty": r["qty"],
+            "book": r["book"] if r["book"] is not None else "",
+            "diff": (f"{r['diff']:+d}" if r["diff"] else 0) if r["diff"] is not None else "",
+            "operator": r["operator"] or "",
+            "tags": ("neg",) if (r["diff"] or 0) < 0 else (),
+        } for r in log])
+        recv = sum(r["receive_qty"] for r in summ)
+        recv_sku = sum(r["receive_skus"] for r in summ)
+        st_qty = sum(r["stocktake_qty"] for r in summ)
+        st_sku = sum(r["stocktake_skus"] for r in summ)
+        st_diff = sum(r["stocktake_diff"] for r in summ)
+        if not summ:
+            self.mobile_summary_var.set(f"{day}：尚無手機入庫／盤點紀錄")
+        else:
+            self.mobile_summary_var.set(
+                f"{day}：入庫 {recv} 件（{recv_sku} SKU）／盤點 {st_qty} 件（{st_sku} SKU，"
+                f"差異 {st_diff:+d}）")
+
+    @write_action
+    def act_barcode_manager(self):
+        dlg = BarcodeDialog(self, self.store)
+        dlg.show()
+        if dlg.changed:
+            self._mutated("sync: 更新條形碼對照")
+
+    def act_mobile_app(self):
+        MobileAppDialog(self, self.cloud, MOBILE_APP_URL).show()
+
+    @write_action
+    def act_check_mobile(self, silent: bool = False):
+        cloud = self.cloud
+        if not cloud.enabled:
+            if not silent:
+                messagebox.showinfo(
+                    "未啟用雲端同步",
+                    "手機 App 上傳的內容要透過雲端同步收取。\n"
+                    "請先到「設定 → 雲端同步設定」啟用 GitHub 同步。")
+            return
+        if cloud.readonly:
+            if not silent:
+                messagebox.showinfo("唯讀模式", "目前由其他辦公室作業中，這台先不收手機上傳。")
+            return
+        self.status_var.set("正在檢查手機上傳…")
+
+        def done(rep):
+            self.after(0, lambda: self._after_mobile_check(rep))
+
+        if not cloud.sync_mobile_async(on_done=done) and not silent:
+            messagebox.showinfo("無法檢查", "目前無法檢查手機上傳（唯讀或未啟用同步）。")
+
+    def _after_mobile_check(self, rep: dict):
+        self._refresh_cloud_status()
+        if rep.get("action") == "error":
+            self.status_var.set(f"檢查手機上傳失敗：{rep.get('reason')}")
+            return
+        n = int(rep.get("processed") or 0)
+        if not n:
+            self.status_var.set(f"沒有新的手機上傳（{datetime.now().strftime('%H:%M')}）")
+            return
+        lines = sum(int(s.get("applied") or 0) for s in rep.get("sessions", []))
+        binds = sum(len(s.get("bindings") or []) for s in rep.get("sessions", []))
+        unknown = sum(len(s.get("unknown") or []) for s in rep.get("sessions", []))
+        self.mobile_day_var.set(datetime.now().strftime("%Y-%m-%d"))
+        self.refresh_all()
+        msg = f"已套用手機上傳 {n} 筆（{lines} 個 SKU）"
+        if binds:
+            msg += f"，新建條碼對照 {binds} 個"
+        if unknown:
+            msg += f"，{unknown} 筆找不到 SKU 未套用"
+        self.status_var.set(msg + "，已上傳雲端")
+
+    def _after_mobile_poll(self, rep: dict):
+        if rep.get("processed"):
+            self._after_mobile_check(rep)
+
+    def _poll_mobile(self):
+        cloud = getattr(self, "cloud", None)
+        if cloud and cloud.enabled and not cloud.readonly:
+            cloud.sync_mobile_async(
+                on_done=lambda rep: self.after(0, lambda: self._after_mobile_poll(rep)))
+        self.after(60000, self._poll_mobile)
+
     def _build_orders_tab(self):
         top = ttk.Frame(self.tab_orders, padding=(6, 6))
         top.pack(fill="x")
@@ -851,6 +994,7 @@ class MainWindow(tk.Tk):
         self.refresh_orders()
         self.refresh_mapping()
         self.refresh_batches()
+        self.refresh_mobile()
 
     @write_action
     def act_import(self, action: str):
@@ -1397,6 +1541,11 @@ class MainWindow(tk.Tk):
         elif pull.get("action") == "error":
             messagebox.showwarning("雲端同步失敗", pull.get("reason", ""))
 
+        inbox = rep.get("inbox") or {}
+        if inbox.get("processed"):
+            lines = sum(int(s.get("applied") or 0) for s in inbox.get("sessions", []))
+            self.status_var.set(f"已收取手機上傳 {inbox['processed']} 筆（{lines} 個 SKU）並同步到雲端")
+            self.refresh_mobile()
         if rep.get("lock") is False or cloud.readonly:
             self._set_readonly(True)
             holder = cloud.lock_holder or "其他辦公室"
@@ -1406,6 +1555,7 @@ class MainWindow(tk.Tk):
                 "可以查詢、匯出，但不能匯入或修改。")
         else:
             self._set_readonly(False)
+            self.after(60000, self._poll_mobile)
 
     def _set_readonly(self, flag: bool):
         state = "disabled" if flag else "normal"

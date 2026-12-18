@@ -116,3 +116,22 @@ def guess_is_tangle(name: str) -> bool:
     if _CC is not None:
         n = _CC.convert(n)
     return ("tangle" in n) or ("扭扭乐" in n)
+
+_BARCODE_STRIP = re.compile(r"[\s　\-_]")
+
+
+def normalize_barcode(value: object) -> str:
+    """條形碼正規化：只留英數（大寫）。
+
+    Excel 的條碼常被存成數字（6901234567890.0）或帶空白／連字號，
+    這裡一併處理，避免同一個條碼因寫法不同而對不上。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):          # Excel 的 6901234567890.0
+        text = text.split(".")[0]
+    text = _BARCODE_STRIP.sub("", text)
+    return text.upper()
