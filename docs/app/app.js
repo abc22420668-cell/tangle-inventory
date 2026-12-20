@@ -9,7 +9,7 @@
 (function () {
   'use strict';
   var L = window.TangleLogic;
-  var APP_VERSION = '1.8.0';
+  var APP_VERSION = '1.8.1';
   var DEFAULT_REPO = 'abc22420668-cell/tangle-inventory-data';
   var K = { cfg: 'tangle_scan_cfg_v1', cat: 'tangle_scan_catalog_v1',
             draft: 'tangle_scan_draft_v1', sessions: 'tangle_scan_sessions_v1' };
@@ -332,18 +332,28 @@
     img.onerror = function () { img.onerror = null; img.src = PLACEHOLDER; };
     img.src = sku.image_url || PLACEHOLDER;
     $('resName').textContent = sku.name;
-    $('resMeta').textContent = sku.code + '｜' + (sku.series || '—') + (sku.brand ? '｜' + sku.brand : '');
-    var stock = Number(sku.stock) || 0;
-    $('resStock').innerHTML = '現有庫存 <span class="stock-now">' + stock + '</span> 件（目錄快照）';
     var st = S.draft.kind === 'STOCKTAKE';
-    $('resStock').innerHTML += st ? '｜盤點數量預設帶入現有庫存' : '';
+    var stock = Number(sku.stock) || 0;
+    if (p.new_sku) {
+      $('resMeta').textContent = '新 SKU（還沒建檔）' + (sku.series ? '｜' + sku.series : '') + (sku.brand ? '｜' + sku.brand : '');
+      $('resStock').innerHTML = '新 SKU：庫存從 <span class="stock-now">0</span> 起，加入清單後由電腦端建立';
+    } else {
+      $('resMeta').textContent = sku.code + '｜' + (sku.series || '—') + (sku.brand ? '｜' + sku.brand : '');
+      $('resStock').innerHTML = '現有庫存 <span class="stock-now">' + stock + '</span> 件（目錄快照）' +
+        (st ? '｜盤點數量預設帶入現有庫存' : '');
+    }
     var input = $('qtyInput');
     input.value = st ? String(stock) : '1';
     var existing = findLine(p);
     if (existing) input.value = String(existing.qty);
-    $('resNote').textContent = p.bind
-      ? '第一次掃到這條碼：' + p.barcode + ' → ' + sku.code + '（加入清單時會建立對應並同步回電腦）'
-      : (existing ? '這張清單已經有這個 SKU，加入會' + (st ? '更新數量' : '累加數量') : '');
+    if (p.new_sku) {
+      $('resNote').textContent = '加入清單後，電腦端會建立新 SKU「' + p.new_sku.name + '」並把條形碼 ' + p.barcode +
+        ' 綁定給它（存檔後自動同步雲端與其他手機）。';
+    } else {
+      $('resNote').textContent = p.bind
+        ? '第一次掃到這條碼：' + p.barcode + ' → ' + (p.sku.code || '') + '（加入清單時會建立對應並同步回電腦）'
+        : (existing ? '這張清單已經有這個 SKU，加入會' + (st ? '更新數量' : '累加數量') : '');
+    }
     $('addBtn').textContent = existing ? (st ? '更新數量' : '累加數量') : '加入清單';
     try { input.focus(); input.select(); } catch (e) {}
   }
@@ -365,10 +375,11 @@
     if (isNaN(qty) || qty < 0 || (!st && qty <= 0)) { toast('請輸入正確的數量', true); return; }
     var sku = S.pending.sku;
     var line = {
-      barcode: S.pending.barcode || '', code: sku.code, name: sku.name, series: sku.series || '',
+      barcode: S.pending.barcode || '', code: sku.code || '', name: sku.name, series: sku.series || '',
       image_url: sku.image_url || '', stock: Number(sku.stock) || 0, qty: qty, ts: L.nowStr()
     };
     if (S.pending.bind) line.bind = true;
+    if (S.pending.new_sku) line.new_sku = S.pending.new_sku;
     var res = L.addLine(S.draft.lines, line, S.draft.kind);
     saveDraft();
     toast((res.merged ? '已更新：' : '已加入：') + sku.name + ' × ' + res.line.qty);
@@ -385,8 +396,24 @@
     $('bindPanel').hidden = false;
     $('bindCode').textContent = code;
     $('bindSearch').value = '';
+    $('newSkuForm').hidden = true;
+    $('btnBindNew').hidden = false;
+    $('nsName').value = ''; $('nsSeries').value = ''; $('nsBrand').value = 'Tangle';
     renderBindList('');
     try { $('bindSearch').focus(); } catch (e) {}
+  }
+
+  /* 未知條碼 → 馬上新增一個 SKU（加入清單後由電腦端建立並綁定條碼） */
+  function createNewSkuFromScan() {
+    var name = ($('nsName').value || '').trim();
+    if (!name) { toast('請填 SKU 名稱', true); return; }
+    var series = ($('nsSeries').value || '').trim();
+    var brand = ($('nsBrand').value || '').trim();
+    var bc = (S.pending && S.pending.barcode) || '';
+    var sku = { code: '', name: name, series: series, brand: brand, image_url: '', stock: 0, barcodes: [bc], __new: true };
+    $('bindPanel').hidden = true;
+    toast('新 SKU：' + name);
+    showResult({ sku: sku, barcode: bc, bind: true, new_sku: { name: name, series: series, brand: brand } });
   }
   function renderBindList(q) {
     var list = L.searchSkus(S.idx, q || '');
@@ -642,6 +669,17 @@
       if (e.key === 'Enter') { e.preventDefault(); confirmAdd(); }
     });
     $('bindSearch').addEventListener('input', function () { renderBindList($('bindSearch').value); });
+    $('btnBindNew').onclick = function () {
+      $('newSkuForm').hidden = false;
+      $('btnBindNew').hidden = true;
+      $('nsBarcode').textContent = (S.pending && S.pending.barcode) || '';
+      try { $('nsName').focus(); } catch (e) {}
+    };
+    $('nsCreate').onclick = createNewSkuFromScan;
+    $('nsCancel').onclick = function () {
+      $('newSkuForm').hidden = true;
+      $('btnBindNew').hidden = false;
+    };
     $('btnOpenList').onclick = function () { show('list'); };
     $('btnBackScan').onclick = function () {
       if (S.uploaded) { S.uploaded = null; show('home'); return; }

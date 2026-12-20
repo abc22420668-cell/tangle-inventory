@@ -297,3 +297,67 @@ def export_purchase_order(path: str, store, consolidation_no: str) -> str:
         cell.border = _BORDER
     wb.save(path)
     return path
+
+
+def export_stocktake_inventory(path: str, store, fields: list[str] | None = None,
+                               only_stocktaken: bool = True, sort_key: str = "series",
+                               meta: dict | None = None) -> dict:
+    """匯出「盤點後的現有庫存」Excel：可選欄位（含盤點日期），一個 SKU 一列。
+
+    fields：store.STOCKTAKE_EXPORT_FIELDS 的 key 清單（依給定順序輸出）。
+    sort_key：series（依系列，預設）／ code（依代碼）／ diff（依最近盤點差異，負的在前）。
+    """
+    labels = dict(store.STOCKTAKE_EXPORT_FIELDS)
+    if fields is None:
+        fields = store.STOCKTAKE_EXPORT_DEFAULT
+    fields = [f for f in fields if f in labels]
+    if not fields:
+        raise ValueError("至少要選一個欄位。")
+    rows = store.stocktake_inventory_rows(only_stocktaken=only_stocktaken)
+    if sort_key == "code":
+        rows.sort(key=lambda r: r["code"])
+    elif sort_key == "diff":
+        rows.sort(key=lambda r: (r["last_diff"] is None, r["last_diff"] or 0,
+                                 r["series"] or "", r["code"]))
+    else:
+        rows.sort(key=lambda r: ((r["series"] or "（未分類）") == "（未分類）",
+                                 r["series"] or "", r["code"]))
+    headers = [labels[f] for f in fields]
+    data = [[r.get(f) if r.get(f) is not None else "" for f in fields] for r in rows]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    _write_sheet(ws, "盤點後現有庫存", headers, data,
+                 widths={"SKU名稱": 30, "圖片連結": 40, "備註": 24, "條形碼": 22,
+                         "系列": 16, "最近盤點時間": 20, "盤點日期": 12})
+    hi = []
+    for i, r in enumerate(rows):
+        bad = (r["stock"] < 0) or (r["last_diff"] is not None and r["last_diff"] != 0)
+        if bad:
+            hi.append(i)
+    if hi:
+        for ridx in hi:
+            for cell in ws[ridx + 2]:
+                cell.fill = _WARN_FILL
+
+    info = wb.create_sheet("匯出資訊")
+    info.column_dimensions["A"].width = 18
+    info.column_dimensions["B"].width = 70
+    lines = [
+        ("匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("報表", "盤點後的現有庫存"),
+        ("範圍", "只含盤點過的 SKU" if only_stocktaken else "全部 SKU（沒盤點過的盤點欄位留空）"),
+        ("排序", {"series": "依系列", "code": "依代碼", "diff": "依最近盤點差異"}.get(sort_key, sort_key)),
+        ("筆數", len(rows)),
+        ("欄位", "、".join(headers)),
+        ("說明", "「盤點日期／最近盤點數量／最近盤點帳面／最近盤點差異」取每個 SKU 最近一次盤點（手動盤點、Excel 匯入、手機盤點都算）。"
+                 "「現有庫存」是目前庫存（初始＋到貨＋手機入庫＋盤點差異±調整−已出貨）。"),
+    ]
+    if meta:
+        lines.extend((str(k), str(v)) for k, v in meta.items())
+    for k, v in lines:
+        info.append([k, v])
+    for cell in info["A"]:
+        cell.font = Font(bold=True)
+    wb.save(path)
+    return {"path": path, "rows": len(rows), "fields": fields}

@@ -80,3 +80,18 @@ assert.strictEqual(L.todayStr(new Date(2026, 11, 18, 9, 5, 7)), '2026-12-18');
 assert.strictEqual(L.nowStr(new Date(2026, 11, 18, 9, 5, 7)), '2026-12-18 09:05:07');
 
 console.log('logic.js: all assertions passed');
+
+// 手機上「未知條碼 → 馬上新增 SKU」：new_sku 要原樣帶進 payload
+const pNew = L.buildPayload({
+  id: 'u-3', kind: 'RECEIVE', operator: '秋', device: 'Android', startedAt: '2026-12-18 10:00:00',
+  lines: [
+    { barcode: '723459018999', qty: 4, ts: '2026-12-18 10:01:00', bind: true, code: '',
+      new_sku: { name: '城市漫步-首爾', series: '城市漫步', brand: 'Tangle' } },
+    { barcode: '6901234567890', qty: 2, ts: '2026-12-18 10:02:00' },
+  ],
+});
+assert.strictEqual(pNew.lines.length, 2);
+assert.strictEqual(pNew.lines[0].bind, true);
+assert.deepStrictEqual(pNew.lines[0].new_sku, { name: '城市漫步-首爾', series: '城市漫步', brand: 'Tangle' });
+assert.strictEqual(pNew.lines[1].new_sku, undefined);
+console.log('logic.js: new_sku payload assertions passed');

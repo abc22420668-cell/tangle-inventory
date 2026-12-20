@@ -452,8 +452,9 @@ class Store:
             if k == "name":
                 sets.append("norm_name=?")
                 vals.append(nz.norm(v))
-                sets.append("series=?")
-                vals.append(nz.series_of(v))
+                if "series" not in fields:      # 有明確指定系列時，不要被名稱推導覆蓋
+                    sets.append("series=?")
+                    vals.append(nz.series_of(v))
             if k == "brand":
                 brand = str(v or "").strip()
                 sets.append("brand=?")
@@ -1205,6 +1206,86 @@ class Store:
             out.append(d)
         return out
 
+    # ------------------------------------------------------------ 盤點後現有庫存（匯出用）
+    STOCKTAKE_EXPORT_FIELDS: list[tuple[str, str]] = [
+        ("last_stocktake_date", "盤點日期"),
+        ("last_counted", "最近盤點數量"),
+        ("last_book", "最近盤點帳面"),
+        ("last_diff", "最近盤點差異"),
+        ("last_stocktake_at", "最近盤點時間"),
+        ("last_operator", "盤點操作人"),
+        ("stocktake_count", "盤點次數"),
+        ("code", "SKU代碼"),
+        ("name", "SKU名稱"),
+        ("series", "系列"),
+        ("brand", "品牌"),
+        ("barcodes", "條形碼"),
+        ("stock", "現有庫存"),
+        ("stocktake_adj", "盤點調整"),
+        ("init_qty", "初始庫存"),
+        ("purchase_in", "採購到貨"),
+        ("mobile_in", "手機入庫"),
+        ("shipped_pending", "已出貨"),
+        ("locked", "訂單已鎖"),
+        ("available", "整倉可用"),
+        ("preorder_demand", "預購需求"),
+        ("in_transit", "在途採購"),
+        ("need_order", "建議採購"),
+        ("image_url", "圖片連結"),
+        ("note", "備註"),
+    ]
+    STOCKTAKE_EXPORT_DEFAULT = [
+        "last_stocktake_date", "code", "name", "series", "brand", "barcodes",
+        "stock", "last_counted", "last_book", "last_diff", "stocktake_adj",
+        "available", "note",
+    ]
+
+    def stocktake_inventory_rows(self, only_stocktaken: bool = False) -> list[dict]:
+        """盤點後的現有庫存：一個 SKU 一列（最近一次盤點的日期／數量／差異 ＋ 目前庫存現況）。"""
+        last: dict[int, dict] = {}
+        for r in self.conn.execute(
+                "SELECT sku_id, ts, qty, delta, ref, note FROM ledger"
+                " WHERE kind='STOCKTAKE' ORDER BY ts, id"):
+            last[r["sku_id"]] = dict(r)
+        counts = {r["sku_id"]: r["n"] for r in self.conn.execute(
+            "SELECT sku_id, COUNT(*) n FROM ledger WHERE kind='STOCKTAKE' GROUP BY sku_id")}
+        ops: dict[tuple[int, str], str] = {}
+        for r in self.conn.execute(
+                "SELECT sku_id, ts, operator FROM mobile_line WHERE kind='STOCKTAKE'"
+                " ORDER BY ts, id"):
+            if r["operator"]:
+                ops[(r["sku_id"], r["ts"])] = r["operator"]
+        bars: dict[int, list[str]] = defaultdict(list)
+        for r in self.conn.execute("SELECT sku_id, code FROM sku_barcode ORDER BY code"):
+            bars[r["sku_id"]].append(r["code"])
+        out = []
+        for s in self.overview():
+            lt = last.get(s["id"])
+            if only_stocktaken and not lt:
+                continue
+            lt = lt or {}
+            has = bool(lt)
+            out.append({
+                "id": s["id"], "code": s["code"], "name": s["name"],
+                "series": s["series"] or "", "brand": s["brand"] or "",
+                "barcodes": ", ".join(bars.get(s["id"], [])),
+                "stock": s["stock"], "init_qty": s["init_qty"], "purchase_in": s["purchase_in"],
+                "mobile_in": s.get("mobile_in", 0), "stocktake_adj": s["stocktake_adj"],
+                "shipped_pending": s["shipped_pending"], "locked": s["locked_all"],
+                "available": s["available"], "preorder_demand": s["preorder_demand"],
+                "in_transit": s["in_transit"], "need_order": s["need_order"],
+                "image_url": s["image_url"] or "", "note": s["note"] or "",
+                "last_stocktake_at": lt.get("ts", "") if has else "",
+                "last_stocktake_date": (lt.get("ts", "") or "")[:10] if has else "",
+                "last_counted": lt.get("qty") if has else None,
+                "last_book": (lt["qty"] - lt["delta"]) if has else None,
+                "last_diff": lt.get("delta") if has else None,
+                "last_label": lt.get("ref", "") if has else "",
+                "last_operator": ops.get((s["id"], lt.get("ts", "")), "") if has else "",
+                "stocktake_count": int(counts.get(s["id"], 0)),
+            })
+        return out
+
     # ------------------------------------------------------------ 計算
     def balance_of(self, sku_id: int) -> int:
         """現有庫存（實體在倉）：初始 + 到貨 + 盤點差異 ± 調整 − 已出貨。
@@ -1705,12 +1786,13 @@ class Store:
             raise ValueError(f"不支援的手機紀錄類型：{kind or '(空白)'}")
         if self.conn.execute("SELECT 1 FROM mobile_session WHERE id=?", (sid,)).fetchone():
             return {"applied": 0, "duplicate": True, "session": sid, "kind": kind,
-                    "lines": [], "bindings": [], "unknown": []}
+                    "lines": [], "bindings": [], "unknown": [], "created": []}
         operator = str(payload.get("operator") or "").strip()[:60] or None
         device = str(payload.get("device") or "").strip()[:120] or None
         started = parse_dt(payload.get("started_at")) if payload.get("started_at") else now_str()
         label_date = started[:10]
         applied, unknown, bindings = [], [], []
+        created: list = []
         for raw_line in (payload.get("lines") or []):
             if not isinstance(raw_line, dict):
                 continue
@@ -1720,6 +1802,25 @@ class Store:
             if sku is None and code:
                 row = self.conn.execute("SELECT * FROM sku WHERE code=?", (code,)).fetchone()
                 sku = dict(row) if row else None
+            # 手機上「掃到新條碼 → 馬上新增 SKU」：new_sku={name, series?, brand?}
+            if sku is None and isinstance(raw_line.get("new_sku"), dict):
+                ns = raw_line["new_sku"]
+                new_name = str(ns.get("name") or "").strip()
+                if new_name:
+                    hit = self.conn.execute("SELECT * FROM sku WHERE norm_name=?",
+                                            (nz.norm(new_name),)).fetchone()
+                    if hit:
+                        sku = dict(hit)          # 同名 SKU 已存在 → 直接拿來用（不重複建）
+                    else:
+                        new_id = self.create_sku(
+                            new_name,
+                            brand=(str(ns.get("brand") or "").strip() or None),
+                            series=(str(ns.get("series") or "").strip() or None))
+                        sku = dict(self.conn.execute("SELECT * FROM sku WHERE id=?",
+                                                     (new_id,)).fetchone())
+                        created.append({"code": sku["code"], "name": sku["name"],
+                                        "series": sku["series"] or "", "brand": sku["brand"] or "",
+                                        "barcode": bc or None})
             if sku is None:
                 unknown.append({"barcode": bc, "code": code, "reason": "找不到對應 SKU"})
                 continue
@@ -1770,7 +1871,7 @@ class Store:
              json.dumps(payload, ensure_ascii=False), now_str()))
         self.conn.commit()
         return {"applied": len(applied), "duplicate": False, "session": sid, "kind": kind,
-                "lines": applied, "bindings": bindings, "unknown": unknown}
+                "lines": applied, "bindings": bindings, "unknown": unknown, "created": created}
 
     def mobile_log(self, day: str | None = None, limit: int = 2000) -> list[dict]:
         sql = ("SELECT m.id, m.session_id, m.ts, m.kind, m.barcode, m.qty, m.book, m.diff,"

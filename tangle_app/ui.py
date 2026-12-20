@@ -15,9 +15,9 @@ from .version import APP_TITLE, APP_VERSION, MOBILE_APP_URL
 from .db import now_str
 from . import keyblob
 from .cloud import CloudSync
-from .dialogs import (BarcodeDialog, CloudSettingsDialog, ImportPreviewDialog, MobileAppDialog,
-                      PasswordDialog, PurchaseDialog, ShipmentResultDialog, SkuEditDialog,
-                      StocktakeDialog)
+from .dialogs import (BarcodeDialog, CloudSettingsDialog, ExportStocktakeDialog,
+                      ImportPreviewDialog, MobileAppDialog, PasswordDialog, PurchaseDialog,
+                      ShipmentResultDialog, SkuEditDialog, StocktakeDialog)
 from .images import ImageStore
 from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
 
@@ -405,6 +405,7 @@ class MainWindow(tk.Tk):
                      values=["全部", "只看有品牌", "只看無品牌", "只看需採購", "只看負庫存"]
                      ).pack(side="left", padx=6)
         self.filter_var.trace_add("write", lambda *_: self.refresh_inventory())
+        ttk.Button(top, text="＋ 新增 SKU", command=self.act_new_sku).pack(side="left", padx=6)
         ttk.Button(top, text="編輯 SKU", command=self.act_edit_sku).pack(side="left", padx=6)
         ttk.Button(top, text="移除 SKU", command=self.act_purge_sku).pack(side="left", padx=6)
         ttk.Button(top, text="手動調整庫存", command=self.act_manual_adjust).pack(side="left", padx=6)
@@ -652,6 +653,8 @@ class MainWindow(tk.Tk):
         ttk.Button(top, text="匯入盤點 Excel", command=lambda: self.act_import("stocktake")).pack(side="left")
         ttk.Button(top, text="手動盤點", command=self.act_manual_stocktake).pack(side="left", padx=6)
         ttk.Button(top, text="匯出盤點差異", command=self.act_export_all).pack(side="left")
+        ttk.Button(top, text="匯出盤點後現有庫存（Excel）…",
+                   command=self.act_export_stocktake_inventory).pack(side="left", padx=6)
         self.stocktake_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.stocktake_summary, font=f(True)).pack(side="right", padx=8)
         cols = [("ts", "盤點時間", 150, "center"), ("label", "盤點批次", 160, "w"),
@@ -792,10 +795,13 @@ class MainWindow(tk.Tk):
             return
         lines = sum(int(s.get("applied") or 0) for s in rep.get("sessions", []))
         binds = sum(len(s.get("bindings") or []) for s in rep.get("sessions", []))
+        created = sum(len(s.get("created") or []) for s in rep.get("sessions", []))
         unknown = sum(len(s.get("unknown") or []) for s in rep.get("sessions", []))
         self.mobile_day_var.set(datetime.now().strftime("%Y-%m-%d"))
         self.refresh_all()
         msg = f"已套用手機上傳 {n} 筆（{lines} 個 SKU）"
+        if created:
+            msg += f"，新增 SKU {created} 個"
         if binds:
             msg += f"，新建條碼對照 {binds} 個"
         if unknown:
@@ -1236,6 +1242,13 @@ class MainWindow(tk.Tk):
         self.status_var.set(f"已匯出採購單：{path}")
         messagebox.showinfo("匯出完成", f"已匯出：\n{path}")
 
+    def act_export_stocktake_inventory(self):
+        """匯出盤點後的現有庫存 Excel（可選欄位，含盤點日期）。"""
+        dlg = ExportStocktakeDialog(self, self.store, default_dir=os.path.expanduser("~"))
+        rep = dlg.show()
+        if rep:
+            self.status_var.set(f"已匯出盤點後現有庫存：{dlg.saved_path}（{rep['rows']} 筆）")
+
     def act_export_all(self):
         path = filedialog.asksaveasfilename(
             defaultextension=".xlsx",
@@ -1261,13 +1274,38 @@ class MainWindow(tk.Tk):
         self.nb.select(self.tab_stocktake)
 
     @write_action
+    @write_action
+    def act_new_sku(self):
+        """新增 SKU（名稱、系列、品牌、條形碼）。"""
+        dlg = SkuEditDialog(self, self.store, None)
+        if dlg.show():
+            self._mutated("sync: 新增 SKU")
+            self._select_sku(dlg.saved_id)
+
+    @write_action
     def act_edit_sku(self):
         row = self.inv_table.selected()
         if not row:
             messagebox.showinfo("請選擇", "請先在 SKU 列表選擇一筆。")
             return
-        if SkuEditDialog(self, self.store, row["id"]).show():
+        dlg = SkuEditDialog(self, self.store, row["id"])
+        if dlg.show():
             self._mutated()
+            self._select_sku(dlg.saved_id)
+
+    def _select_sku(self, sku_id):
+        """在 SKU 清單選取某一筆（新增／編輯後定位）。"""
+        if not sku_id:
+            return
+        try:
+            tree = self.inv_table.tree
+            iid = str(sku_id)
+            if tree.exists(iid):
+                tree.selection_set(iid)
+                tree.focus(iid)
+                tree.see(iid)
+        except Exception:
+            pass
 
     @write_action
     def act_purge_sku(self):

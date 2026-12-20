@@ -9,7 +9,9 @@ from tkinter import messagebox, ttk
 
 from . import normalize as nz
 from .db import now_str
-from .excelio import FIELD_LABEL
+from datetime import datetime
+
+from .excelio import FIELD_LABEL, export_stocktake_inventory
 
 LABEL_KIND = {
     "inventory": "初始庫存",
@@ -403,42 +405,238 @@ class StocktakeDialog(BaseDialog):
 
 
 class SkuEditDialog(BaseDialog):
-    def __init__(self, master, store, sku_id: int):
-        super().__init__(master, "編輯 SKU", "640x400")
+    """編輯 SKU ／ 新增 SKU：名稱、系列、品牌、條形碼、圖片連結、備註。"""
+
+    def __init__(self, master, store, sku_id: int | None = None, barcode: str = ""):
+        super().__init__(master, "編輯 SKU" if sku_id else "新增 SKU", "740x580")
         self.store = store
         self.sku_id = sku_id
-        row = store.conn.execute("SELECT * FROM sku WHERE id=?", (sku_id,)).fetchone()
-        pad = {"padx": 12, "pady": 6}
-        self.name_var = tk.StringVar(value=row["name"])
-        self.brand_var = tk.StringVar(value=row["brand"] or "")
-        self.url_var = tk.StringVar(value=row["image_url"] or "")
-        self.note_var = tk.StringVar(value=row["note"] or "")
-        ttk.Label(self, text="SKU 代碼").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Label(self, text=row["code"]).grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(self, text="SKU 名稱").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(self, textvariable=self.name_var, width=44).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Label(self, text="品牌").grid(row=2, column=0, sticky="w", **pad)
-        ttk.Entry(self, textvariable=self.brand_var, width=24).grid(row=2, column=1, sticky="w", **pad)
-        ttk.Label(self, text="（留空＝不列入採購需求；目前 Tangle 商品請填 Tangle，新品牌直接打名稱）",
-                  foreground="#666").grid(row=3, column=1, sticky="w", padx=12)
-        ttk.Label(self, text="圖片連結").grid(row=4, column=0, sticky="w", **pad)
-        ttk.Entry(self, textvariable=self.url_var, width=44).grid(row=4, column=1, sticky="w", **pad)
-        ttk.Label(self, text="備註").grid(row=5, column=0, sticky="w", **pad)
-        ttk.Entry(self, textvariable=self.note_var, width=44).grid(row=5, column=1, sticky="w", **pad)
-        bar = ttk.Frame(self)
-        bar.grid(row=6, column=0, columnspan=2, pady=16)
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(bar, text="儲存", command=self._ok).pack(side="right", padx=8)
+        self.saved_id = sku_id
+        self.result = None
+        self._mode = "edit" if sku_id else "new"
+        self._bcs: list[str] = []
+        self._orig_bcs: list[str] = []
+        self.make_footer()
+        self._build()
+        self._reload(barcode=barcode)
 
-    def _ok(self):
-        name = self.name_var.get().strip()
-        if not name:
-            messagebox.showerror("名稱空白", "SKU 名稱不可空白。", parent=self)
+    # ---------------------------------------------------------------- 版面
+    def _build(self):
+        form = ttk.Frame(self, padding=(18, 12))
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        pad = {"padx": (0, 8), "pady": 5}
+
+        ttk.Label(form, text="SKU 代碼").grid(row=0, column=0, sticky="w", **pad)
+        self.code_var = tk.StringVar()
+        ttk.Label(form, textvariable=self.code_var, font=("", 10, "bold")).grid(
+            row=0, column=1, sticky="w", pady=5)
+
+        ttk.Label(form, text="SKU 名稱 *").grid(row=1, column=0, sticky="w", **pad)
+        self.name_var = tk.StringVar()
+        self.name_entry = ttk.Entry(form, textvariable=self.name_var, width=46)
+        self.name_entry.grid(row=1, column=1, sticky="ew", pady=5)
+
+        ttk.Label(form, text="系列").grid(row=2, column=0, sticky="w", **pad)
+        self.series_var = tk.StringVar()
+        ttk.Combobox(form, textvariable=self.series_var, width=24,
+                     values=self._values("series")).grid(row=2, column=1, sticky="w", pady=5)
+
+        ttk.Label(form, text="品牌").grid(row=3, column=0, sticky="w", **pad)
+        self.brand_var = tk.StringVar()
+        ttk.Combobox(form, textvariable=self.brand_var, width=24,
+                     values=self._values("brand")).grid(row=3, column=1, sticky="w", pady=5)
+        ttk.Label(form, text="（品牌留空＝不列入採購需求；Tangle 商品請填 Tangle，新品牌直接打名稱）",
+                  foreground="#666").grid(row=4, column=1, sticky="w")
+
+        ttk.Label(form, text="條形碼").grid(row=5, column=0, sticky="nw", **pad)
+        bf = ttk.Frame(form)
+        bf.grid(row=5, column=1, sticky="ew", pady=5)
+        self.bc_list = tk.Listbox(bf, height=4, font=("Microsoft JhengHei UI", 10),
+                                  activestyle="none", exportselection=False)
+        self.bc_list.pack(fill="x")
+        row = ttk.Frame(bf)
+        row.pack(fill="x", pady=(4, 0))
+        self.bc_var = tk.StringVar()
+        bc_ent = ttk.Entry(row, textvariable=self.bc_var, width=24)
+        bc_ent.pack(side="left")
+        bc_ent.bind("<Return>", lambda e: self._bc_add())
+        ttk.Button(row, text="加入條形碼", command=self._bc_add).pack(side="left", padx=4)
+        ttk.Button(row, text="移除選取的條形碼", command=self._bc_remove).pack(side="left", padx=2)
+        ttk.Label(bf, text="用掃描槍掃一次或手動貼上，按「加入條形碼」；按「儲存」才寫入。",
+                  foreground="#666").pack(anchor="w", pady=(3, 0))
+
+        ttk.Label(form, text="圖片連結").grid(row=6, column=0, sticky="w", **pad)
+        self.url_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.url_var, width=46).grid(row=6, column=1, sticky="ew", pady=5)
+
+        ttk.Label(form, text="備註").grid(row=7, column=0, sticky="w", **pad)
+        self.note_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.note_var, width=46).grid(row=7, column=1, sticky="ew", pady=5)
+
+        self.hint_var = tk.StringVar(value="")
+        ttk.Label(form, textvariable=self.hint_var, foreground="#0f766e",
+                  wraplength=660, justify="left").grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        bar = self.footer
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self._save).pack(side="right", padx=8)
+        self.btn_new = ttk.Button(bar, text="＋ 新增 SKU", command=self._switch_new)
+        self.btn_new.pack(side="left")
+        self.btn_label = ttk.Label(bar, foreground="#666", text="")
+        self.btn_label.pack(side="left", padx=8)
+
+    def _values(self, col: str) -> list[str]:
+        rows = self.store.conn.execute(
+            f"SELECT DISTINCT {col} v FROM sku WHERE {col} IS NOT NULL AND {col}<>'' ORDER BY 1"
+        ).fetchall()
+        return ["Tangle"] + [r["v"] for r in rows if r["v"] != "Tangle"]
+
+    # ---------------------------------------------------------------- 載入
+    def _reload(self, barcode: str = "", new: bool = False):
+        self.hint_var.set("")
+        if new or not self.sku_id:
+            self._mode = "new"
+            self.title("新增 SKU")
+            self.code_var.set("（自動編號）")
+            self.name_var.set("")
+            self.series_var.set("")
+            self.brand_var.set("Tangle")
+            self.url_var.set("")
+            self.note_var.set("")
+            self._bcs, self._orig_bcs = [], []
+            self.btn_new.state(["disabled"])
+            self.btn_label.configure(text="目前是新增模式：填好資料按「儲存」就會建立新 SKU")
+            self.name_entry.focus_set()
+        else:
+            row = self.store.conn.execute("SELECT * FROM sku WHERE id=?", (self.sku_id,)).fetchone()
+            if row is None:
+                return
+            self._mode = "edit"
+            self.title("編輯 SKU")
+            self.code_var.set(row["code"])
+            self.name_var.set(row["name"])
+            self.series_var.set(row["series"] or "")
+            self.brand_var.set(row["brand"] or "")
+            self.url_var.set(row["image_url"] or "")
+            self.note_var.set(row["note"] or "")
+            self._orig_bcs = self.store.barcodes_of(self.sku_id)
+            self._bcs = list(self._orig_bcs)
+            self.btn_new.state(["!disabled"])
+            self.btn_label.configure(text=f"編輯中：{row['code']}（按「＋ 新增 SKU」改為建立新的一筆）")
+        if barcode:
+            self._bc_add(barcode)
+        self._refresh_bc()
+
+    def _switch_new(self):
+        self._reload(new=True)
+
+    def _refresh_bc(self):
+        self.bc_list.delete(0, "end")
+        for bc in self._bcs:
+            self.bc_list.insert("end", bc)
+
+    def _bc_add(self, value: str | None = None):
+        raw = self.bc_var.get() if value is None else value
+        try:
+            bc = nz.normalize_barcode(raw)
+        except Exception:
+            bc = str(raw or "").strip()
+        if not bc:
             return
-        self.store.update_sku(self.sku_id, name=name, brand=self.brand_var.get().strip(),
-                              image_url=self.url_var.get().strip(), note=self.note_var.get().strip())
+        if len(bc) < 4:
+            messagebox.showinfo("條形碼", f"條形碼太短，可能掃錯了：{raw}", parent=self)
+            return
+        if bc in self._bcs:
+            self.bc_var.set("")
+            return
+        other = self.store.sku_by_barcode(bc)
+        if other is not None and other["id"] != self.sku_id:
+            if not messagebox.askyesno(
+                    "條形碼已屬於別的 SKU",
+                    f"條形碼 {bc} 目前屬於 {other['code']} {other['name']}。\n"
+                    "要改綁到這個 SKU 嗎？（儲存後生效）", parent=self):
+                return
+        self._bcs.append(bc)
+        self.bc_var.set("")
+        self._refresh_bc()
+
+    def _bc_remove(self):
+        sel = list(self.bc_list.curselection())
+        if not sel:
+            messagebox.showinfo("移除條形碼", "請先在清單選一個條形碼。", parent=self)
+            return
+        for idx in sorted(sel, reverse=True):
+            del self._bcs[idx]
+        self._refresh_bc()
+
+    # ---------------------------------------------------------------- 儲存
+    def _sync_from_form(self):
+        self.name_var.set(self.name_var.get().strip())
+        self.series_var.set(self.series_var.get().strip())
+        self.brand_var.set(self.brand_var.get().strip())
+
+    def _save(self):
+        self._sync_from_form()
+        name = self.name_var.get()
+        if not name:
+            messagebox.showerror("SKU 名稱", "SKU 名稱不可空白。", parent=self)
+            return
+        brand = self.brand_var.get()
+        series = self.series_var.get()
+        url = self.url_var.get().strip()
+        note = self.note_var.get().strip()
+
+        if self._mode == "new":
+            dup = self.store.conn.execute(
+                "SELECT id, code, name FROM sku WHERE norm_name=?", (nz.norm(name),)).fetchone()
+            if dup is not None:
+                if not messagebox.askyesno(
+                        "已有相同 SKU",
+                        f"資料庫已經有同名 SKU：{dup['code']} {dup['name']}\n\n"
+                        "要改成編輯那一筆（把上面的資料與條形碼存到它）嗎？\n"
+                        "選「否」可以回去改名稱。", parent=self):
+                    return
+                self.sku_id = dup["id"]
+                self.saved_id = dup["id"]
+                self._orig_bcs = self.store.barcodes_of(self.sku_id)
+                self._mode = "edit"
+            else:
+                new_id = self.store.create_sku(name, brand=brand or None, series=series or None,
+                                               image_url=url or None, note=note or None)
+                self.sku_id = new_id
+                self.saved_id = new_id
+                self._orig_bcs = []
+                self._mode = "edit"
+                self._sync_barcodes(new_id)
+                row = self.store.conn.execute(
+                    "SELECT code, name FROM sku WHERE id=?", (new_id,)).fetchone()
+                self.result = True
+                self._reload()
+                self.hint_var.set(
+                    f"✓ 已新增 SKU：{row['code']} {row['name']}（條形碼 {len(self._bcs)} 個）。"
+                    "視窗保持開啟，可以繼續加條碼或按「關閉」。")
+                return
+
+        # 編輯既有 SKU
+        self.store.update_sku(self.sku_id, name=name, brand=brand, series=series,
+                              image_url=url, note=note)
+        self._sync_barcodes(self.sku_id)
         self.result = True
-        self.destroy()
+        self._reload()
+        self.hint_var.set(f"✓ 已儲存 {self.code_var.get()}（條形碼 {len(self._bcs)} 個）")
+
+    def _sync_barcodes(self, sku_id: int):
+        for bc in self._bcs:
+            if self.store.sku_by_barcode(bc) is None:
+                try:
+                    self.store.set_barcode(bc, sku_id, source="manual")
+                except ValueError:
+                    pass
+        for bc in self._orig_bcs:
+            if bc not in self._bcs:
+                self.store.remove_barcode(bc)
+        self._orig_bcs = list(self._bcs)
 
 
 class ShipmentResultDialog(BaseDialog):
@@ -1403,6 +1601,7 @@ class BarcodeDialog(BaseDialog):
 
         bar = self.footer
         ttk.Button(bar, text="匯入條碼 Excel…", command=self._import).pack(side="left")
+        ttk.Button(bar, text="＋ 新增 SKU 並綁定此條碼…", command=self._new_sku).pack(side="left", padx=8)
         ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
         self._fill()
 
@@ -1476,6 +1675,17 @@ class BarcodeDialog(BaseDialog):
             self.store.remove_barcode(bc)
         self.changed = True
         self._fill()
+
+    def _new_sku(self):
+        """掃到新條碼、清單裡又沒有這個 SKU → 直接新增一個 SKU 並綁定。"""
+        bc = self.bc_var.get().strip()
+        dlg = SkuEditDialog(self, self.store, None, barcode=bc)
+        if dlg.show():
+            self.changed = True
+            self._fill()
+            self._select(str(dlg.saved_id))
+            self.sel_var.set("已新增 SKU 並綁定條碼")
+            self.bc_var.set("")
 
     def _import(self):
         from tkinter import filedialog
@@ -1554,3 +1764,105 @@ class MobileAppDialog(BaseDialog):
         self.clipboard_clear()
         self.clipboard_append(text or "")
         messagebox.showinfo("已複製", msg, parent=self)
+
+class ExportStocktakeDialog(BaseDialog):
+    """匯出「盤點後的現有庫存」Excel：勾選要匯出的欄位（含盤點日期）。"""
+
+    SORTS = [("依系列（預設）", "series"), ("依代碼", "code"), ("依最近盤點差異", "diff")]
+
+    def __init__(self, master, store, default_dir: str | None = None):
+        super().__init__(master, "匯出盤點後的現有庫存（Excel）", "860x560")
+        self.store = store
+        self.default_dir = default_dir
+        self.saved_path = None
+        self.make_footer()
+
+        ttk.Label(self, padding=(14, 10, 14, 2), justify="left", wraplength=820,
+                  text=("勾選要匯出的欄位（「盤點日期」＝每個 SKU 最近一次盤點的日期），"
+                        "一個 SKU 一列。\n"
+                        "「現有庫存」是目前庫存；「最近盤點數量／帳面／差異」是最後一次盤點的數字（手動、Excel、手機盤點都算）。")
+                  ).pack(fill="x")
+
+        body = ttk.Frame(self, padding=(14, 6))
+        body.pack(fill="both", expand=True)
+        defaults = set(store.STOCKTAKE_EXPORT_DEFAULT)
+        self.vars: dict[str, tk.BooleanVar] = {}
+        cols = 3
+        for i, (key, label) in enumerate(store.STOCKTAKE_EXPORT_FIELDS):
+            v = tk.BooleanVar(value=key in defaults)
+            self.vars[key] = v
+            ttk.Checkbutton(body, text=label, variable=v, command=self._update_preview).grid(
+                row=i // cols, column=i % cols, sticky="w", padx=(0, 16), pady=2)
+
+        opt = ttk.LabelFrame(self, text="範圍與排序", padding=(12, 8))
+        opt.pack(fill="x", padx=14, pady=(6, 0))
+        self.only_var = tk.BooleanVar(value=True)
+        ttk.Radiobutton(opt, text="只匯出有盤點過的 SKU（建議）", variable=self.only_var,
+                        value=True, command=self._update_preview).pack(side="left")
+        ttk.Radiobutton(opt, text="全部 SKU（沒盤點過的盤點欄位留空）", variable=self.only_var,
+                        value=False, command=self._update_preview).pack(side="left", padx=(12, 0))
+        ttk.Label(opt, text="排序").pack(side="left", padx=(24, 4))
+        self.sort_var = tk.StringVar(value=self.SORTS[0][0])
+        ttk.Combobox(opt, textvariable=self.sort_var, state="readonly", width=16,
+                     values=[s for s, _ in self.SORTS]).pack(side="left")
+        self.sort_var.trace_add("write", lambda *_: self._update_preview())
+
+        self.preview_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.preview_var, foreground="#0f766e",
+                  padding=(16, 8)).pack(fill="x")
+
+        bar = self.footer
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="匯出 Excel…", command=self._export).pack(side="right", padx=8)
+        ttk.Button(bar, text="全部勾選", command=lambda: self._check_all(True)).pack(side="left")
+        ttk.Button(bar, text="回到預設欄位", command=lambda: self._check_all(None)).pack(side="left", padx=6)
+        ttk.Button(bar, text="全部不選", command=lambda: self._check_all(False)).pack(side="left")
+        self._update_preview()
+
+    def _check_all(self, value):
+        defaults = set(self.store.STOCKTAKE_EXPORT_DEFAULT)
+        for key, v in self.vars.items():
+            v.set(True if value is True else (False if value is False else key in defaults))
+        self._update_preview()
+
+    def _keys(self) -> list[str]:
+        return [k for k, _ in self.store.STOCKTAKE_EXPORT_FIELDS if self.vars[k].get()]
+
+    def _update_preview(self):
+        keys = self._keys()
+        rows = self.store.stocktake_inventory_rows(only_stocktaken=bool(self.only_var.get()))
+        dates = sorted({r["last_stocktake_date"] for r in rows if r["last_stocktake_date"]})
+        span = f"｜盤點日期 {dates[0]}～{dates[-1]}" if dates else ""
+        self.preview_var.set(f"將匯出 {len(rows)} 筆 SKU／{len(keys)} 個欄位{span}")
+
+    def _export(self):
+        keys = self._keys()
+        if not keys:
+            messagebox.showinfo("匯出", "請至少勾選一個欄位。", parent=self)
+            return
+        from tkinter import filedialog
+        name = f"盤點後現有庫存_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        path = filedialog.asksaveasfilename(
+            parent=self, title="儲存 Excel", defaultextension=".xlsx", initialfile=name,
+            initialdir=self.default_dir or os.path.expanduser("~"),
+            filetypes=[("Excel 活頁簿", "*.xlsx")])
+        if not path:
+            return
+        sort_key = dict(self.SORTS).get(self.sort_var.get(), "series")
+        try:
+            rep = export_stocktake_inventory(
+                path, self.store, fields=keys,
+                only_stocktaken=bool(self.only_var.get()), sort_key=sort_key)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("匯出失敗", str(exc), parent=self)
+            return
+        self.saved_path = path
+        self.result = rep
+        if messagebox.askyesno("匯出完成",
+                               f"已匯出 {rep['rows']} 筆 SKU、{len(rep['fields'])} 個欄位：\n{path}\n\n"
+                               "要現在打開這個檔案嗎？", parent=self):
+            try:
+                os.startfile(path)
+            except Exception:
+                pass
+        self.destroy()

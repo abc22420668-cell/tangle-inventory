@@ -194,3 +194,60 @@ def test_catalog_payload_for_phone(store):
     assert item["name"] == "金屬-銀" and item["series"] == "金屬"
     assert item["barcodes"] == ["6901234567890"] and item["stock"] == 6
     assert item["image_url"] == "https://img/x.jpg"
+
+
+# ---------------------------------------------------------------- 手機上「新增 SKU」
+def test_mobile_new_sku_created_bound_and_stocked(store):
+    sid, code0 = _sku(store, "金屬-銀", stock=5)
+    store.set_barcode("6901234567890", sid)
+    payload = _session("s-new-1", "RECEIVE", [
+        {"barcode": "6901234567890", "qty": 3, "ts": "2026-12-18 10:01:00"},
+        # 掃到新條碼 → 馬上新增 SKU（new_sku）→ 入庫 4 件
+        {"barcode": "723459018999", "qty": 4, "ts": "2026-12-18 10:02:00", "bind": True,
+         "new_sku": {"name": "城市漫步-首爾", "series": "城市漫步", "brand": "Tangle"}},
+    ])
+    rep = store.apply_mobile_session(payload)
+    assert rep["applied"] == 2 and rep["unknown"] == []
+    assert len(rep["created"]) == 1
+    new = rep["created"][0]
+    assert new["name"] == "城市漫步-首爾" and new["series"] == "城市漫步" and new["brand"] == "Tangle"
+    assert new["barcode"] == "723459018999"
+    row = store.sku_by_barcode("723459018999")
+    assert row is not None and row["name"] == "城市漫步-首爾"
+    assert row["is_tangle"] == 1 and row["brand"] == "Tangle"
+    ov = {r["code"]: r for r in store.overview()}
+    assert ov[row["code"]]["stock"] == 4            # 新 SKU 庫存 = 入庫數量
+    assert ov[code0]["stock"] == 8                  # 舊 SKU +3
+    assert [b for b in rep["bindings"] if b["barcode"] == "723459018999"][0]["code"] == row["code"]
+
+
+def test_mobile_new_sku_stocktake_and_same_name_reused(store):
+    # 同名 SKU 已存在 → 不重複建立，直接綁條碼並套用盤點
+    sid, code = _sku(store, "夜光-星空", stock=2)
+    # 第一次：新名稱 → 建立 + 盤點 9
+    rep = store.apply_mobile_session(_session("s-new-2", "STOCKTAKE", [
+        {"barcode": "723459010001", "qty": 9, "ts": "2026-12-18 11:00:00", "bind": True,
+         "new_sku": {"name": "水果-柑橘", "series": "水果", "brand": "Tangle"}},
+    ]))
+    assert len(rep["created"]) == 1 and rep["applied"] == 1
+    new_row = store.sku_by_barcode("723459010001")
+    assert store.balance_of(new_row["id"]) == 9
+    assert rep["lines"][0]["diff"] == 9 and rep["lines"][0]["book"] == 0
+    # 第二次：同名（夜光-星空）＋新條碼 → 併到既有 SKU
+    rep2 = store.apply_mobile_session(_session("s-new-3", "RECEIVE", [
+        {"barcode": "723459010002", "qty": 5, "ts": "2026-12-18 11:10:00", "bind": True,
+         "new_sku": {"name": "夜光-星空", "series": "夜光", "brand": "Tangle"}},
+    ]))
+    assert rep2["created"] == []
+    assert store.sku_by_barcode("723459010002")["id"] == sid
+    assert store.balance_of(sid) == 7
+    used = store.conn.execute("SELECT COUNT(*) c FROM sku WHERE name='夜光-星空'").fetchone()["c"]
+    assert used == 1
+
+
+def test_mobile_new_sku_without_name_is_reported(store):
+    rep = store.apply_mobile_session(_session("s-new-4", "RECEIVE", [
+        {"barcode": "723459010003", "qty": 2, "ts": "2026-12-18 12:00:00", "new_sku": {"name": "  "}},
+    ]))
+    assert rep["applied"] == 0 and len(rep["unknown"]) == 1
+    assert store.sku_by_barcode("723459010003") is None

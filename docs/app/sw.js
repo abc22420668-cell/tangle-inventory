@@ -1,5 +1,5 @@
 /* 離線快取 app 外殼；GitHub API 一律走網路 */
-const CACHE = 'tangle-scan-v1.8.0';
+const CACHE = 'tangle-scan-v1.8.1';
 const ASSETS = ['./', './index.html', './style.css', './logic.js', './app.js',
   './vendor/zxing.min.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', (e) => {

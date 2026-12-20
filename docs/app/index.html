@@ -79,6 +79,18 @@
       <input id="bindSearch" placeholder="輸入 SKU 名稱／代碼／系列來找" autocomplete="off">
       <div id="bindList" class="bind-list"></div>
       <div class="muted" id="bindHint">選一個 SKU，之後這個條形碼就會自動對應（會同步回電腦）。</div>
+      <button id="btnBindNew" class="ghost big" style="width:100%;margin-top:10px">＋ 清單裡沒有？馬上新增一個 SKU</button>
+      <div id="newSkuForm" hidden style="margin-top:10px">
+        <div class="card-h">新增 SKU（條形碼 <span id="nsBarcode"></span>）</div>
+        <input id="nsName" placeholder="SKU 名稱（必填，例：城市漫步-大阪）" autocomplete="off">
+        <input id="nsSeries" placeholder="系列（例：城市漫步）" autocomplete="off">
+        <input id="nsBrand" placeholder="品牌" value="Tangle" autocomplete="off">
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button id="nsCreate" class="primary" style="flex:1">建立並加入清單</button>
+          <button id="nsCancel" class="ghost">取消</button>
+        </div>
+        <div class="muted" style="margin-top:6px">建立後會出現在電腦端的 SKU 清單，庫存從 0 開始；到貨入庫的數量才計入庫存。</div>
+      </div>
     </div>
 
     <div class="bottom-bar">

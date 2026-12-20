@@ -104,6 +104,11 @@
       var o = { barcode: normalizeBarcode(l.barcode || ''), qty: qty, ts: l.ts || opts.startedAt };
       if (l.code) o.code = l.code;
       if (l.bind) o.bind = true;
+      if (l.new_sku && l.new_sku.name) {
+        o.new_sku = { name: String(l.new_sku.name) };
+        if (l.new_sku.series) o.new_sku.series = String(l.new_sku.series);
+        if (l.new_sku.brand) o.new_sku.brand = String(l.new_sku.brand);
+      }
       out.push(o);
     }
     return {
