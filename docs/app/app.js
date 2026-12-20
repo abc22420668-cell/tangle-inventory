@@ -398,6 +398,9 @@
     $('bindSearch').value = '';
     $('newSkuForm').hidden = true;
     $('btnBindNew').hidden = false;
+    $('bindSearch').hidden = false;
+    $('bindList').hidden = false;
+    $('bindHint').hidden = false;
     $('nsName').value = ''; $('nsSeries').value = ''; $('nsBrand').value = 'Tangle';
     renderBindList('');
     try { $('bindSearch').focus(); } catch (e) {}
@@ -672,13 +675,21 @@
     $('btnBindNew').onclick = function () {
       $('newSkuForm').hidden = false;
       $('btnBindNew').hidden = true;
+      $('bindSearch').hidden = true;
+      $('bindList').hidden = true;
+      $('bindHint').hidden = true;
       $('nsBarcode').textContent = (S.pending && S.pending.barcode) || '';
+      try { $('newSkuForm').scrollIntoView({ block: 'center' }); } catch (e) {}
       try { $('nsName').focus(); } catch (e) {}
     };
     $('nsCreate').onclick = createNewSkuFromScan;
     $('nsCancel').onclick = function () {
       $('newSkuForm').hidden = true;
       $('btnBindNew').hidden = false;
+      $('bindSearch').hidden = false;
+      $('bindList').hidden = false;
+      $('bindHint').hidden = false;
+      try { $('bindSearch').focus(); } catch (e) {}
     };
     $('btnOpenList').onclick = function () { show('list'); };
     $('btnBackScan').onclick = function () {
