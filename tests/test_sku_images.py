@@ -226,3 +226,23 @@ def test_apply_without_auto_pick_uses_first_row(store, data):
     SI.apply_matches(store, rep)                       # 沒呼叫 auto_pick → 用第一列
     got = store.conn.execute("SELECT image_url FROM sku WHERE id=?", (data["ids"]["metal"],)).fetchone()[0]
     assert got == IMG.format("first")
+
+
+def test_swirlz_series_in_series_column_and_unknown_series_plain_item_fallback(store):
+    """Swirlz 配圖表：SKU 名稱沒有系列（系列記在 series 欄）；系列寫法不同（璀璨晶鑽 vs 璀璨星鑽）時，
+    只接受「名稱就只有品項名」的 SKU。"""
+    bihai, _ = _sku(store, "碧海", series="玉見光變")
+    ice, _ = _sku(store, "冰川", series="璀璨星鑽")
+    grape, _ = _sku(store, "舒心-葡萄", series="舒心")
+    rows = [
+        {"row": 2, "name": "原裝 Swirlz正版扭扭樂-玉見光變-碧海", "url": IMG.format("bihai")},
+        {"row": 3, "name": "原裝Swirlz扭扭樂-璀璨晶鑽-冰川", "url": IMG.format("ice")},
+        {"row": 4, "name": "原裝Swirlz扭扭樂-水果系列-葡萄", "url": IMG.format("grape")},
+    ]
+    rep = SI.match_image_rows(store, rows)
+    got = {i["row"]: i for i in rep["items"]}
+    assert got[2]["sku_id"] == bihai and got[2]["how"].startswith("玉见光变")
+    assert got[3]["sku_id"] == ice and "系列「璀璨晶钻」對不到" in got[3]["how"]
+    assert got[4]["status"] == "unmatched"            # 名稱含系列的 SKU 不能只憑品項名硬配
+    out = SI.apply_matches(store, rep)
+    assert sorted(u["name"] for u in out["updated"]) == ["冰川", "碧海"]

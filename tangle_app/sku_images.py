@@ -145,6 +145,11 @@ def _index(store) -> dict:
             idx[k].add(sid)
         if s.get("norm_name"):
             idx[s["norm_name"]].add(sid)
+        # SKU 名稱沒有系列時（例：名稱「碧海」、系列「玉見光變」）也要能用「系列-品項」對到
+        ser = nz.norm(s.get("series") or "")
+        if ser and nz.norm(s["name"]) != ser:
+            for ik in _item_keys(item_of(s["name"])):
+                idx[f"{ser}-{ik}"].add(sid)
     for r in store.conn.execute("SELECT raw_name, norm_raw, sku_id FROM alias"):
         if r["sku_id"] in skus and r["norm_raw"]:
             idx[r["norm_raw"]].add(r["sku_id"])
@@ -156,7 +161,24 @@ def _index(store) -> dict:
         if r["sku_id"] in skus:
             for k in _item_keys(item_of(r["raw_name"])):
                 items[k].add(r["sku_id"])
-    return {"skus": skus, "idx": idx, "items": items}
+    # 名稱「只有品項名」的 SKU（例：名稱「冰川」、系列「璀璨星鑽」）→ 系列寫法不同時還能對到
+    plain: dict[str, set] = defaultdict(set)
+    for sid, s in skus.items():
+        nm = nz.norm(s["name"])
+        for k in _item_keys(item_of(s["name"])):
+            if nm == k:
+                plain[k].add(sid)
+    return {"skus": skus, "idx": idx, "items": items, "plain": plain}
+
+
+def _series_known(series_tok: str, skus: dict) -> bool:
+    """DB 裡有沒有這個系列（比對 sku.series 欄與 sku.name 的 token）。"""
+    if not series_tok:
+        return False
+    for s in skus.values():
+        if series_tok in nz.norm(s.get("series") or "") or series_tok in nz.norm(s["name"]):
+            return True
+    return False
 
 
 def _suggest(name: str, skus: dict, want_series: str = "") -> dict | None:
@@ -184,7 +206,7 @@ def match_image_rows(store, rows: list[dict]) -> dict:
       status：matched（可套用）／ambiguous（對到多個 SKU，待確認）／unmatched（找不到 SKU）
     """
     ix = _index(store)
-    skus, idx, items = ix["skus"], ix["idx"], ix["items"]
+    skus, idx, items, plain = ix["skus"], ix["idx"], ix["items"], ix["plain"]
     out: list[dict] = []
     for r in rows:
         name, url = r["name"], r["url"]
@@ -202,16 +224,30 @@ def match_image_rows(store, rows: list[dict]) -> dict:
             if len(ids) > 1:
                 amb |= ids
         toks = _tokens(name)
-        if hit is None and not amb and len(toks) == 1:
-            # 只有品項名（沒有系列）才用「品項名」比對；有系列卻對不到時不要亂配到別系列的同名品項
+        if hit is None and not amb and toks:
             it = item_of(name)
-            ids: set = set()
-            for k in _item_keys(it):
-                ids |= items.get(k, set())
-            if len(ids) == 1:
-                hit = (next(iter(ids)), f"品項名「{it}」")
-            elif len(ids) > 1:
-                amb |= ids
+            keys_it = _item_keys(it)
+            if len(toks) == 1:
+                # 表上只有品項名（沒有系列）→ 用全庫品項名比對
+                ids: set = set()
+                for k in keys_it:
+                    ids |= items.get(k, set())
+                how_item = f"品項名「{it}」"
+            elif not _series_known(toks[-2], skus):
+                # 表上有系列、但 DB 完全沒有這個系列（例：璀璨晶鑽 vs 璀璨星鑽）→
+                # 只接受「名稱本身就只寫品項名」的 SKU（例：名稱「冰川」），
+                # 不能配到「舒心-紫（葡萄）」這種名稱含系列的 SKU。
+                ids = set()
+                for k in keys_it:
+                    ids |= plain.get(k, set())
+                how_item = f"品項名「{it}」（系列「{toks[-2]}」對不到）"
+            else:
+                ids, how_item = set(), ""
+            if ids and how_item:
+                if len(ids) == 1:
+                    hit = (next(iter(ids)), how_item)
+                else:
+                    amb |= ids
         if hit is not None:
             sid, how = hit
             s = skus[sid]
