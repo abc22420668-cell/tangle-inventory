@@ -17,7 +17,7 @@ from . import keyblob
 from .cloud import CloudSync
 from .dialogs import (BarcodeDialog, CloudSettingsDialog, ExportStocktakeDialog,
                       ImportPreviewDialog, MobileAppDialog, PasswordDialog, PurchaseDialog,
-                      ShipmentResultDialog, SkuEditDialog, StocktakeDialog)
+                      ShipmentResultDialog, SkuEditDialog, SkuImageImportDialog, StocktakeDialog)
 from .images import ImageStore
 from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
 
@@ -410,6 +410,7 @@ class MainWindow(tk.Tk):
         ttk.Button(top, text="移除 SKU", command=self.act_purge_sku).pack(side="left", padx=6)
         ttk.Button(top, text="手動調整庫存", command=self.act_manual_adjust).pack(side="left", padx=6)
         ttk.Button(top, text="訂單已鎖明細", command=self.act_locked_breakdown).pack(side="left", padx=6)
+        ttk.Button(top, text="匯入 SKU 圖片…", command=self.act_import_sku_images).pack(side="left", padx=6)
         self.inv_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.inv_summary, font=f(True)).pack(side="right", padx=8)
 
@@ -1274,6 +1275,29 @@ class MainWindow(tk.Tk):
         self.nb.select(self.tab_stocktake)
 
     @write_action
+    @write_action
+    def act_import_sku_images(self):
+        """匯入 SKU 配圖表（Excel：Image URL ＋ SKU 字串）→ 配對 SKU 圖片。"""
+        path = filedialog.askopenfilename(
+            parent=self, title="選擇 SKU 配圖表（Excel：Image URL ＋ SKU）",
+            filetypes=[("Excel／CSV", "*.xlsx *.xlsm *.csv"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        try:
+            dlg = SkuImageImportDialog(self, self.store, path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("讀取配圖表失敗", str(exc), parent=self)
+            return
+        res = dlg.show()
+        if res and res.get("updated"):
+            self._mutated("sync: 匯入 SKU 圖片")
+            self.status_var.set(f"已匯入 SKU 圖片：更新 {len(res['updated'])} 個 SKU"
+                                f"（略過 {len(res.get('skipped') or [])} 個已有圖片）")
+            try:
+                self.start_image_prefetch()
+            except Exception:
+                pass
+
     @write_action
     def act_new_sku(self):
         """新增 SKU（名稱、系列、品牌、條形碼）。"""

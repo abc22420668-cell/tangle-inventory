@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import normalize as nz
+from . import sku_images as SI
 from .db import now_str
 from datetime import datetime
 
@@ -1865,4 +1866,168 @@ class ExportStocktakeDialog(BaseDialog):
                 os.startfile(path)
             except Exception:
                 pass
+        self.destroy()
+
+class SkuImageImportDialog(BaseDialog):
+    """匯入 SKU 配圖表（Excel：Image URL ＋ SKU 字串）→ 配對並套用 SKU 圖片。"""
+
+    FILTERS = ["全部", "會更新", "已有圖片（略過）", "近似匹配", "找不到 SKU", "重複列"]
+
+    def __init__(self, master, store, path: str):
+        super().__init__(master, "匯入 SKU 圖片（配圖表）", "960x690")
+        from .ui import DataTable
+        self.store = store
+        self.path = path
+        self.report = SI.match_image_rows(store, SI.read_image_excel(path))
+        self.sm = SI.summarize(self.report)
+        self.applied = None
+        self.make_footer()
+
+        sm = self.sm
+        name = os.path.basename(path)
+        ttk.Label(self, padding=(14, 10, 14, 2), justify="left", wraplength=900,
+                  font=("Microsoft JhengHei UI", 10, "bold"),
+                  text=(f"配圖表：{name}｜共 {sm['rows']} 列 → 對應 {sm['all_skus']} 個 SKU"
+                        f"（直接對到 {sm['matched_skus']} 個、近似匹配 {sm['guess_skus']} 個）")).pack(fill="x")
+        ttk.Label(self, padding=(14, 0, 14, 4), justify="left", wraplength=900, foreground="#444",
+                  text=(f"其中 {sm['fill']} 個目前沒有圖片 → 會補圖；{sm['has_img']} 個已有圖片（勾下面的「覆蓋」才會換）"
+                        f"｜重複列：{sm['dup_skus']} 個 SKU 在表中出現多次（圖片相同，用第一列）"
+                        f"｜找不到 SKU：{sm['unmatched']} 列（多半是軟件裡還沒有的新 SKU）")).pack(fill="x")
+
+        top = ttk.Frame(self, padding=(14, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="顯示").pack(side="left")
+        self.filter_var = tk.StringVar(value=self.FILTERS[0])
+        cb = ttk.Combobox(top, textvariable=self.filter_var, state="readonly", width=18, values=self.FILTERS)
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._fill())
+        self.count_var = tk.StringVar()
+        ttk.Label(top, textvariable=self.count_var, foreground="#666").pack(side="left", padx=10)
+
+        self.overwrite_var = tk.BooleanVar(value=False)
+        self.guess_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="已有的圖片也換成這份表的圖（覆蓋）", variable=self.overwrite_var,
+                        command=self._fill).pack(side="right")
+        ttk.Checkbutton(top, text="套用近似匹配（同系列唯一沒對到的）", variable=self.guess_var,
+                        command=self._fill).pack(side="right", padx=10)
+
+        cols = [("row", "列", 40, "center"), ("name", "Excel 的 SKU 字串", 250, "w"),
+                ("target", "對應 SKU", 168, "w"), ("cur", "目前圖片", 58, "center"),
+                ("result", "結果", 112, "w"), ("note", "備註", 250, "w")]
+        self.table = DataTable(self, cols, height=16)
+        self.table.pack(fill="both", expand=True, padx=12, pady=(2, 4))
+
+        bar = self.footer
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        self.btn_apply = ttk.Button(bar, text="套用並更新", command=self._apply)
+        self.btn_apply.pack(side="right", padx=8)
+        ttk.Label(bar, foreground="#666",
+                  text="套用後會上傳雲端，並更新手機 App 的商品目錄（圖片連結）。").pack(side="left")
+        self._picking = bool(sm["dup_skus"])
+        if self._picking:
+            self.btn_apply.state(["disabled"])
+        self._fill()
+        if self._picking:      # 重複列要下載縮圖看白底比例（挑產品圖、避開促銷圖）→ 背景做
+            threading.Thread(target=self._pick_worker, daemon=True).start()
+
+    def _pick_worker(self):
+        try:
+            SI.auto_pick(self.report)
+        except Exception:  # noqa: BLE001
+            pass
+        self._picking = False
+        try:
+            self.after(0, self._after_pick)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _after_pick(self):
+        self.btn_apply.state(["!disabled"])
+        self._fill()
+
+    def _view(self, it: dict) -> tuple[str, str, str]:
+        """(bucket, 結果文字, 目前圖片文字)"""
+        st = it["status"]
+        picked = it.get("pick")
+        same = (it.get("image_url") or "") == (it.get("url") or "")
+        cur = "已有" if it.get("image_url") else ("沒有" if st in ("matched", "guess") else "")
+        tag = "（採用）" if (picked and str(it.get("pick_note") or "").startswith("採用")) else ""
+        if st == "matched":
+            if picked is False:
+                return ("dup", "重複列，不採用", cur)
+            if it["image_url"]:
+                if same:
+                    return ("has", "已有圖片（相同）" + tag, cur)
+                return ("has", ("覆蓋" if self.overwrite_var.get() else "已有圖片（略過）") + tag, cur)
+            return ("fill", "補圖" + tag, cur)
+        if st == "guess":
+            if picked is False:
+                return ("dup", "近似・重複不採用", cur)
+            if not self.guess_var.get():
+                return ("guess", "近似（不套用）", cur)
+            if same:
+                return ("guess", "近似（圖片相同）" + tag, cur)
+            return ("guess", "近似匹配" + tag, cur)
+        if st == "ambiguous":
+            return ("amb", "待確認（多個 SKU）", cur)
+        return ("miss", "找不到 SKU", cur)
+
+    def _fill(self):
+        if self._picking:
+            self.table.set_rows([])
+            self.count_var.set("正在檢查重複列的圖片（自動挑白底產品圖，約幾秒）…")
+            return
+        flt = self.filter_var.get()
+        rows = []
+        n_upd = 0
+        for idx, it in enumerate(self.report["items"]):
+            bucket, res, cur = self._view(it)
+            sug = it.get("suggest")
+            note = it.get("note") or ""
+            if it.get("pick_note"):
+                note = (note + "；" if note else "") + it["pick_note"]
+            if it["status"] == "matched" and it.get("how") and it["how"] != "完全相符":
+                note = (f"以「{it['how']}」對到；" + note) if note else f"以「{it['how']}」對到"
+            if it["status"] in ("unmatched", "ambiguous") and sug:
+                sug_txt = f"建議：{sug['code']} {sug['sku_name']}（{sug['score']:.2f}）"
+                note = (note + "；" if note else "") + sug_txt
+            target = f"{it['code']} {it['sku_name']}".strip() if it["code"] else ""
+            same = (it.get("image_url") or "") == (it.get("url") or "")
+            will_change = (not same) and (
+                bucket == "fill"
+                or (bucket == "guess" and self.guess_var.get())
+                or (bucket == "has" and self.overwrite_var.get()))
+            if will_change:
+                n_upd += 1
+            if flt == "會更新" and not will_change:
+                continue
+            if flt == "已有圖片（略過）" and not (bucket == "has" and not self.overwrite_var.get()):
+                continue
+            if flt == "近似匹配" and bucket not in ("guess",):
+                continue
+            if flt == "找不到 SKU" and bucket not in ("miss", "amb"):
+                continue
+            if flt == "重複列" and "重複" not in note:
+                continue
+            tags = ("ok",) if bucket == "fill" else (("nontangle",) if bucket == "dup" else ())
+            rows.append({"iid": str(idx), "row": it["row"], "name": it["name"], "target": target,
+                         "cur": cur, "result": res, "note": note, "tags": tags})
+        self.table.set_rows(rows)
+        self.count_var.set(f"顯示 {len(rows)} 列｜按「套用並更新」會處理 {n_upd} 列")
+
+    def _apply(self):
+        if self._picking:
+            return
+        rep = SI.apply_matches(self.store, self.report, overwrite=bool(self.overwrite_var.get()),
+                               include_guess=bool(self.guess_var.get()))
+        self.applied = rep
+        msg = f"已更新 {len(rep['updated'])} 個 SKU 的圖片。"
+        if rep["same"]:
+            msg += f"\n圖片本來就一樣：{len(rep['same'])} 個"
+        if rep["skipped"]:
+            msg += f"\n已有圖片、沒有覆蓋：{len(rep['skipped'])} 個（要換請勾「覆蓋」再套用一次）"
+        if rep["failed"]:
+            msg += f"\n失敗：{len(rep['failed'])} 個"
+        messagebox.showinfo("匯入 SKU 圖片", msg, parent=self)
+        self.result = rep
         self.destroy()

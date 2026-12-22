@@ -443,6 +443,21 @@ class Store:
             self._add_alias(raw, sku_id, source, 1.0)
         self.conn.commit()
 
+    def set_sku_image(self, sku_id: int, image_url: str | None) -> dict:
+        """設定 SKU 的圖片連結（匯入配圖表用）。"""
+        url = str(image_url or "").strip()
+        row = self.conn.execute("SELECT code, name, image_url FROM sku WHERE id=?",
+                                (sku_id,)).fetchone()
+        if row is None:
+            raise ValueError("找不到 SKU。")
+        old = row["image_url"] or ""
+        if old != url:
+            self.conn.execute("UPDATE sku SET image_url=?, updated_at=? WHERE id=?",
+                              (url, now_str(), sku_id))
+            self.conn.commit()
+        return {"sku_id": sku_id, "code": row["code"], "name": row["name"],
+                "old": old, "image_url": url, "changed": old != url}
+
     def update_sku(self, sku_id: int, **fields):
         allowed = {"name", "is_tangle", "image_url", "note", "series", "brand"}
         sets, vals = [], []
