@@ -361,3 +361,63 @@ def export_stocktake_inventory(path: str, store, fields: list[str] | None = None
         cell.font = Font(bold=True)
     wb.save(path)
     return {"path": path, "rows": len(rows), "fields": fields}
+
+
+_MISS_FILL = PatternFill("solid", fgColor="F2F2F2")
+
+
+def export_stocktake_day(path: str, store, day: str = "", fields: list[str] | None = None,
+                         meta: dict | None = None) -> dict:
+    """匯出某一天的盤點清單 Excel：那天盤點過的 SKU 列在一起（前面），沒盤點的列在一起（後面、備註「未盤點」）。
+
+    fields：store.STOCKTAKE_DAY_FIELDS 的 key 清單（依給定順序輸出）。
+    """
+    labels = dict(store.STOCKTAKE_DAY_FIELDS)
+    if fields is None:
+        fields = store.STOCKTAKE_DAY_DEFAULT
+    fields = [f for f in fields if f in labels]
+    if not fields:
+        raise ValueError("至少要選一個欄位。")
+    day = (str(day or "").strip() or datetime.now().strftime("%Y-%m-%d"))[:10]
+    rows = store.stocktake_day_rows(day)
+    headers = [labels[f] for f in fields]
+    data = [[(r.get(f) if r.get(f) is not None else "") for f in fields] for r in rows]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    _write_sheet(ws, f"盤點清單 {day}", headers, data,
+                 widths={"SKU": 26, "SKU代碼": 10, "系列": 14, "條形碼": 22, "數量": 8,
+                         "盤點日期": 12, "備註": 12, "最近盤點日期": 14,
+                         "最近盤點數量": 12, "最近盤點差異": 12, "盤點次數": 10,
+                         "整倉可用": 10, "訂單已鎖": 10})
+    for i, r in enumerate(rows):
+        if not r["counted_today"]:
+            for cell in ws[i + 2]:
+                cell.fill = _MISS_FILL
+
+    counted = [r for r in rows if r["counted_today"]]
+    missing = [r for r in rows if not r["counted_today"]]
+    info = wb.create_sheet("匯出資訊")
+    info.column_dimensions["A"].width = 18
+    info.column_dimensions["B"].width = 70
+    lines = [
+        ("匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("報表", f"{day} 盤點清單"),
+        ("盤點日期", day),
+        ("已盤點", f"{len(counted)} 個 SKU／{sum(int(r['stock'] or 0) for r in counted)} 件"),
+        ("未盤點", f"{len(missing)} 個 SKU（備註標「未盤點」，排在後面、灰底）"),
+        ("筆數", len(rows)),
+        ("欄位", "、".join(headers)),
+        ("說明", "「數量」＝現有庫存（今日已盤點的就是今天盤點的數量，除非之後又出貨）。"
+                 "「盤點日期」只有當天盤點過的才有值；沒盤點的看「最近盤點日期」。"),
+    ]
+    if meta:
+        lines.extend((str(k), str(v)) for k, v in meta.items())
+    for k, v in lines:
+        info.append([k, v])
+    for cell in info["A"]:
+        cell.font = Font(bold=True)
+    wb.save(path)
+    return {"path": path, "day": day, "rows": len(rows), "counted": len(counted),
+            "counted_qty": sum(int(r["stock"] or 0) for r in counted),
+            "missing": len(missing), "fields": headers}

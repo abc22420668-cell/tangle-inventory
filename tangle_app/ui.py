@@ -15,9 +15,10 @@ from .version import APP_TITLE, APP_VERSION, MOBILE_APP_URL
 from .db import now_str
 from . import keyblob
 from .cloud import CloudSync
-from .dialogs import (BarcodeDialog, CloudSettingsDialog, ExportStocktakeDialog,
-                      ImportPreviewDialog, MobileAppDialog, PasswordDialog, PurchaseDialog,
-                      ShipmentResultDialog, SkuEditDialog, SkuImageImportDialog, StocktakeDialog)
+from .dialogs import (BarcodeDialog, CloudSettingsDialog, ExportStocktakeDayDialog,
+                      ExportStocktakeDialog, ImportPreviewDialog, MobileAppDialog, PasswordDialog,
+                      PurchaseDialog, ShipmentResultDialog, SkuEditDialog, SkuImageImportDialog,
+                      StocktakeDialog)
 from .images import ImageStore
 from .store import ORDER_KIND_TEXT, STATUS_TEXT, Store
 
@@ -656,6 +657,8 @@ class MainWindow(tk.Tk):
         ttk.Button(top, text="匯出盤點差異", command=self.act_export_all).pack(side="left")
         ttk.Button(top, text="匯出盤點後現有庫存（Excel）…",
                    command=self.act_export_stocktake_inventory).pack(side="left", padx=6)
+        ttk.Button(top, text="匯出當日盤點清單（Excel）…",
+                   command=self.act_export_stocktake_day).pack(side="left")
         self.stocktake_summary = tk.StringVar()
         ttk.Label(top, textvariable=self.stocktake_summary, font=f(True)).pack(side="right", padx=8)
         cols = [("ts", "盤點時間", 150, "center"), ("label", "盤點批次", 160, "w"),
@@ -1254,6 +1257,15 @@ class MainWindow(tk.Tk):
         rep = dlg.show()
         if rep:
             self.status_var.set(f"已匯出盤點後現有庫存：{dlg.saved_path}（{rep['rows']} 筆）")
+
+    def act_export_stocktake_day(self):
+        """匯出某一天的盤點清單 Excel（已盤點在前、未盤點在後並備註「未盤點」）。"""
+        dlg = ExportStocktakeDayDialog(self, self.store, default_dir=os.path.expanduser("~"))
+        rep = dlg.show()
+        if rep:
+            self.status_var.set(
+                f"已匯出 {rep['day']} 盤點清單：{rep['rows']} 筆（已盤點 {rep['counted']}、"
+                f"未盤點 {rep['missing']}）→ {dlg.saved_path}")
 
     def act_export_all(self):
         path = filedialog.asksaveasfilename(

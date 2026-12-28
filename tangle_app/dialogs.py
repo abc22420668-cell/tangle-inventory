@@ -12,7 +12,7 @@ from . import sku_images as SI
 from .db import now_str
 from datetime import datetime
 
-from .excelio import FIELD_LABEL, export_stocktake_inventory
+from .excelio import FIELD_LABEL, export_stocktake_day, export_stocktake_inventory
 
 LABEL_KIND = {
     "inventory": "初始庫存",
@@ -2030,4 +2030,108 @@ class SkuImageImportDialog(BaseDialog):
             msg += f"\n失敗：{len(rep['failed'])} 個"
         messagebox.showinfo("匯入 SKU 圖片", msg, parent=self)
         self.result = rep
+        self.destroy()
+
+
+class ExportStocktakeDayDialog(BaseDialog):
+    """匯出某一天的盤點清單 Excel：已盤點的列在一起（前）、未盤點的列在一起（後，備註「未盤點」）。"""
+
+    def __init__(self, master, store, default_dir: str | None = None):
+        super().__init__(master, "匯出每日盤點清單（Excel）", "820x400")
+        self.store = store
+        self.default_dir = default_dir
+        self.saved_path = None
+        self.make_footer()
+
+        ttk.Label(self, padding=(14, 10, 14, 2), justify="left", wraplength=780,
+                  text=("匯出某一天的盤點清單：那天盤點過的 SKU 列在一起（前面），"
+                        "沒盤點的列在一起（後面，備註「未盤點」、灰底）。\n"
+                        "「數量」＝現有庫存；「盤點日期」只有那天盤點過才有值。")
+                  ).pack(fill="x")
+
+        top = ttk.Frame(self, padding=(14, 8, 14, 2))
+        top.pack(fill="x")
+        ttk.Label(top, text="日期").pack(side="left")
+        self.day_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        ent = ttk.Entry(top, textvariable=self.day_var, width=12)
+        ent.pack(side="left", padx=6)
+        self.day_var.trace_add("write", lambda *_: self._update_preview())
+        ttk.Button(top, text="今天", command=lambda: self.day_var.set(
+            datetime.now().strftime("%Y-%m-%d"))).pack(side="left")
+        self.preview_var = tk.StringVar()
+        ttk.Label(top, textvariable=self.preview_var, foreground="#0f766e").pack(side="left", padx=14)
+
+        body = ttk.Frame(self, padding=(14, 6))
+        body.pack(fill="both", expand=True)
+        defaults = set(store.STOCKTAKE_DAY_DEFAULT)
+        self.vars: dict[str, tk.BooleanVar] = {}
+        cols = 4
+        for i, (key, label) in enumerate(store.STOCKTAKE_DAY_FIELDS):
+            v = tk.BooleanVar(value=key in defaults)
+            self.vars[key] = v
+            ttk.Checkbutton(body, text=label, variable=v, command=self._update_preview).grid(
+                row=i // cols, column=i % cols, sticky="w", padx=(0, 14), pady=2)
+
+        bar = self.footer
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="匯出 Excel…", command=self._export).pack(side="right", padx=8)
+        ttk.Button(bar, text="預設欄位", command=lambda: self._check(None)).pack(side="left", padx=6)
+        ttk.Button(bar, text="全部勾選", command=lambda: self._check(True)).pack(side="left")
+        ttk.Button(bar, text="全部不選", command=lambda: self._check(False)).pack(side="left")
+        self._update_preview()
+
+    def _check(self, value):
+        defaults = set(self.store.STOCKTAKE_DAY_DEFAULT)
+        for key, v in self.vars.items():
+            v.set(True if value is True else (False if value is False else key in defaults))
+        self._update_preview()
+
+    def _day(self) -> str:
+        return (self.day_var.get() or "").strip()[:10]
+
+    def _keys(self) -> list[str]:
+        return [k for k, _ in self.store.STOCKTAKE_DAY_FIELDS if self.vars[k].get()]
+
+    def _update_preview(self):
+        day = self._day()
+        try:
+            rows = self.store.stocktake_day_rows(day)
+        except Exception:  # noqa: BLE001
+            self.preview_var.set("")
+            return
+        counted = [r for r in rows if r["counted_today"]]
+        self.preview_var.set(
+            f"{day}：已盤點 {len(counted)} 個 SKU／{sum(int(r['stock'] or 0) for r in counted)} 件、"
+            f"未盤點 {len(rows) - len(counted)} 個 SKU（共 {len(rows)} 筆）")
+
+    def _export(self):
+        keys = self._keys()
+        if not keys:
+            messagebox.showinfo("匯出", "請至少勾選一個欄位。", parent=self)
+            return
+        day = self._day()
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            parent=self, title="儲存 Excel", defaultextension=".xlsx",
+            initialfile=f"盤點清單_{day}.xlsx",
+            initialdir=self.default_dir or os.path.expanduser("~"),
+            filetypes=[("Excel 活頁簿", "*.xlsx")])
+        if not path:
+            return
+        try:
+            rep = export_stocktake_day(path, self.store, day=day, fields=keys)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("匯出失敗", str(exc), parent=self)
+            return
+        self.saved_path = path
+        self.result = rep
+        if messagebox.askyesno(
+                "匯出完成",
+                f"{rep['day']}：已盤點 {rep['counted']} 個 SKU（{rep['counted_qty']} 件）、"
+                f"未盤點 {rep['missing']} 個 SKU，共 {rep['rows']} 筆。\n{path}\n\n要現在打開這個檔案嗎？",
+                parent=self):
+            try:
+                os.startfile(path)
+            except Exception:
+                pass
         self.destroy()

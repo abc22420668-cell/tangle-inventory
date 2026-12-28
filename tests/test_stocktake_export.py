@@ -4,7 +4,7 @@ from __future__ import annotations
 import openpyxl
 import pytest
 
-from tangle_app.excelio import export_stocktake_inventory
+from tangle_app.excelio import export_stocktake_day, export_stocktake_inventory
 from tangle_app.store import Store
 
 
@@ -129,3 +129,46 @@ def test_export_sort_by_diff_and_all_skus(store, data, tmp_path):
 def test_export_requires_fields(store, data, tmp_path):
     with pytest.raises(ValueError):
         export_stocktake_inventory(str(tmp_path / "x.xlsx"), store, fields=[])
+
+
+def test_stocktake_day_rows_groups_counted_then_missing(store, data):
+    """當日盤點清單：今天盤點過的排前面，沒盤點的排後面並標「未盤點」。"""
+    rows = store.stocktake_day_rows("2026-12-18")
+    assert [r["counted_today"] for r in rows] == [True, True, False]
+    assert all(r["counted_date"] == "2026-12-18" and r["remark"] == "" for r in rows[:2])
+    last = rows[-1]
+    assert last["remark"] == "未盤點" and last["counted_date"] == ""
+    assert last["last_stocktake_date"] == ""            # 從沒盤點過
+    # 別的一天（沒人盤點）→ 全部都是未盤點
+    other = store.stocktake_day_rows("2026-12-25")
+    assert all(not r["counted_today"] and r["remark"] == "未盤點" for r in other)
+
+
+def test_export_stocktake_day_excel_layout(store, data, tmp_path):
+    out = tmp_path / "盤點清單.xlsx"
+    rep = export_stocktake_day(str(out), store, day="2026-12-18")
+    assert rep["day"] == "2026-12-18" and rep["rows"] == 3
+    assert rep["counted"] == 2 and rep["missing"] == 1
+    assert rep["counted_qty"] == 11 + 6                 # 金屬-銀 11（盤點後又入庫 4）、雲彩-甜莓 6
+    wb = openpyxl.load_workbook(out)
+    ws = wb["盤點清單 2026-12-18"]
+    assert [c.value for c in ws[1]] == ["SKU代碼", "SKU", "系列", "數量", "盤點日期", "備註"]
+    body = [[c.value for c in row] for row in ws.iter_rows(min_row=2)]
+    assert [r[1] for r in body] == ["金屬-銀", "雲彩-甜莓", "金屬-玫金"]
+    assert body[0][3] == 11 and body[0][4] == "2026-12-18" and body[0][5] in (None, "")
+    assert body[2][4] in (None, "") and body[2][5] == "未盤點"
+    # 未盤點那列灰底
+    assert ws.cell(row=4, column=6).fill.fgColor.rgb.endswith("F2F2F2")
+    info = {r[0]: r[1] for r in wb["匯出資訊"].iter_rows(values_only=True)}
+    assert info["盤點日期"] == "2026-12-18"
+    assert "已盤點" in info and "2 個 SKU" in info["已盤點"]
+
+
+def test_export_stocktake_day_custom_fields_and_validation(store, data, tmp_path):
+    with pytest.raises(ValueError):
+        export_stocktake_day(str(tmp_path / "x.xlsx"), store, day="2026-12-18", fields=[])
+    out = tmp_path / "min.xlsx"
+    rep = export_stocktake_day(str(out), store, day="2026-12-18", fields=["name", "stock"])
+    assert rep["fields"] == ["SKU", "數量"]
+    ws = openpyxl.load_workbook(out).worksheets[0]
+    assert [c.value for c in ws[1]] == ["SKU", "數量"]

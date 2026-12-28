@@ -1317,6 +1317,40 @@ class Store:
         "available", "note",
     ]
 
+    STOCKTAKE_DAY_FIELDS: list[tuple[str, str]] = [
+        ("code", "SKU代碼"),
+        ("name", "SKU"),
+        ("series", "系列"),
+        ("barcodes", "條形碼"),
+        ("stock", "數量"),
+        ("counted_date", "盤點日期"),
+        ("remark", "備註"),
+        ("last_stocktake_date", "最近盤點日期"),
+        ("last_counted", "最近盤點數量"),
+        ("last_diff", "最近盤點差異"),
+        ("stocktake_count", "盤點次數"),
+        ("available", "整倉可用"),
+        ("locked", "訂單已鎖"),
+    ]
+    STOCKTAKE_DAY_DEFAULT = ["code", "name", "series", "stock", "counted_date", "remark"]
+
+    def stocktake_day_rows(self, day: str = "") -> list[dict]:
+        """某一天的盤點清單：那天（預設今天）盤點過的排前面，沒盤點的排後面並在備註標「未盤點」。
+
+        「數量」＝現有庫存（今天盤點過的＝今天的盤點數，除非之後又出貨）。
+        「盤點日期」只有那天盤點過的才有值；沒盤點的請看「最近盤點日期」。
+        """
+        day = (str(day or "").strip() or now_str())[:10]
+        rows = self.stocktake_inventory_rows(only_stocktaken=False)
+        for r in rows:
+            counted = (r["last_stocktake_date"] == day)
+            r["counted_today"] = counted
+            r["counted_date"] = day if counted else ""
+            r["remark"] = "" if counted else "未盤點"
+        rows.sort(key=lambda r: (0 if r["counted_today"] else 1,
+                                 (r["series"] or "") == "", r["series"] or "", r["code"]))
+        return rows
+
     def stocktake_inventory_rows(self, only_stocktaken: bool = False) -> list[dict]:
         """盤點後的現有庫存：一個 SKU 一列（最近一次盤點的日期／數量／差異 ＋ 目前庫存現況）。"""
         last: dict[int, dict] = {}
