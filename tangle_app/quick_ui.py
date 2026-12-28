@@ -93,7 +93,9 @@ class QuickFrame(ttk.Frame):
         super().__init__(master)
         self.win = win
         self.store = win.store
-        self._sku_names: list[str] = []
+        self._cur: dict | None = None      # 目前正在輸入的訂單（訂單號→SKU 一列一列加，完成後才換下一張）
+        self._skus: list[dict] = []
+        self._sku_map: dict[str, str] = {}
         self._setup_style()
         self._build_header()
         pw = ttk.Panedwindow(self, orient="horizontal")
@@ -255,37 +257,57 @@ class QuickFrame(ttk.Frame):
         r1.pack(fill="x")
         ttk.Label(r1, text="訂單號", style="Quick.TLabel").pack(side="left")
         self.order_var = tk.StringVar()
-        self.order_cb = ttk.Combobox(r1, textvariable=self.order_var, width=13)
+        self.order_cb = ttk.Combobox(r1, textvariable=self.order_var, width=18)
         self.order_cb.pack(side="left", padx=2)
-        ttk.Label(r1, text="數量", style="Quick.TLabel").pack(side="left", padx=(4, 0))
-        self.qty_var = tk.StringVar(value="1")
-        ttk.Spinbox(r1, from_=1, to=99999, textvariable=self.qty_var, width=4).pack(side="left", padx=2)
-        ttk.Button(r1, text="出庫確認加入", style="Quick.TButton",
-                   command=self.act_add_line).pack(side="left", padx=3)
+        self.order_cb.bind("<Return>", lambda e: self.act_start_order())
+        self.btn_start = ttk.Button(r1, text="開始訂單", style="Quick.TButton",
+                                    command=self.act_start_order)
+        self.btn_start.pack(side="left", padx=2)
+        self.btn_finish = ttk.Button(r1, text="完成訂單", style="Quick.TButton",
+                                     command=self.act_finish_order)
+        self.btn_finish.pack(side="left", padx=2)
+        self.cur_var = tk.StringVar()      # 編輯狀態（畫面用訂單號欄反灰＋按鈕灰顯表示，這裡只留給狀態判斷）
 
         r2 = ttk.Frame(p, padding=(4, 2, 4, 0))
         r2.pack(fill="x")
-        ttk.Label(r2, text="SKU", style="Quick.TLabel").pack(side="left")
-        self.sku_search_var = tk.StringVar()
-        ttk.Entry(r2, textvariable=self.sku_search_var, width=7).pack(side="left", padx=2)
-        self.sku_search_var.trace_add("write", lambda *_: self._filter_sku_cb())
-        self.sku_var = tk.StringVar()
-        self.sku_cb = ttk.Combobox(r2, textvariable=self.sku_var, width=18, state="readonly")
-        self.sku_cb.pack(side="left", padx=2)
+        ttk.Label(r2, text="品牌", style="Quick.TLabel").pack(side="left")
+        self.brand_var = tk.StringVar()
+        self.brand_cb = ttk.Combobox(r2, textvariable=self.brand_var, width=8, state="readonly")
+        self.brand_cb.pack(side="left", padx=2)
+        self.brand_cb.bind("<<ComboboxSelected>>", lambda e: self._on_brand_change())
+        ttk.Label(r2, text="系列", style="Quick.TLabel").pack(side="left", padx=(4, 0))
+        self.series_var = tk.StringVar()
+        self.series_cb = ttk.Combobox(r2, textvariable=self.series_var, width=10, state="readonly")
+        self.series_cb.pack(side="left", padx=2)
+        self.series_cb.bind("<<ComboboxSelected>>", lambda e: self._on_series_change())
 
         r3 = ttk.Frame(p, padding=(4, 2, 4, 0))
         r3.pack(fill="x")
-        ttk.Button(r3, text="改數量", style="Quick.TButton", command=self.act_edit_line).pack(side="left")
-        ttk.Button(r3, text="刪明細", style="Quick.TButton", command=self.act_del_line).pack(side="left", padx=3)
-        ttk.Button(r3, text="刪整單", style="Quick.TButton", command=self.act_del_order).pack(side="left")
-        ttk.Button(r3, text="改單號", style="Quick.TButton", command=self.act_rename_order).pack(side="left", padx=3)
+        ttk.Label(r3, text="SKU", style="Quick.TLabel").pack(side="left")
+        self.sku_var = tk.StringVar()
+        self.sku_cb = ttk.Combobox(r3, textvariable=self.sku_var, width=14, state="readonly")
+        self.sku_cb.pack(side="left", padx=2)
+        ttk.Label(r3, text="數量", style="Quick.TLabel").pack(side="left", padx=(4, 0))
+        self.qty_var = tk.StringVar(value="1")
+        self.qty_spin = ttk.Spinbox(r3, from_=1, to=99999, textvariable=self.qty_var, width=4)
+        self.qty_spin.pack(side="left", padx=2)
+        self.btn_add_sku = ttk.Button(r3, text="＋ 增加 SKU", style="Quick.TButton",
+                                      command=self.act_add_line)
+        self.btn_add_sku.pack(side="left", padx=2)
+
+        r4 = ttk.Frame(p, padding=(4, 2, 4, 0))
+        r4.pack(fill="x")
+        ttk.Button(r4, text="改數量", style="Quick.TButton", command=self.act_edit_line).pack(side="left")
+        ttk.Button(r4, text="刪明細", style="Quick.TButton", command=self.act_del_line).pack(side="left", padx=3)
+        ttk.Button(r4, text="刪整單", style="Quick.TButton", command=self.act_del_order).pack(side="left")
+        ttk.Button(r4, text="改單號", style="Quick.TButton", command=self.act_rename_order).pack(side="left", padx=3)
         self.orders_sum = tk.StringVar()
-        ttk.Label(r3, textvariable=self.orders_sum, foreground="#0f766e",
+        ttk.Label(r4, textvariable=self.orders_sum, foreground="#0f766e",
                   style="Quick.TLabel").pack(side="right")
 
-        cols = [("order_no", "訂單號", 100, "w"), ("name", "SKU", 140, "w"),
-                ("qty", "數量", 36, "center"), ("avail", "可用", 40, "center")]
-        self.qo_table = _compact(DataTable(p, cols, height=8))
+        cols = [("order_no", "訂單號", 116, "w"), ("name", "SKU", 122, "w"),
+                ("qty", "數量", 34, "center"), ("avail", "可用", 38, "center")]
+        self.qo_table = _compact(DataTable(p, cols, height=6))
         self.qo_table.pack(fill="both", expand=True, padx=4, pady=(2, 4))
 
     def _build_sum_tab(self):
@@ -344,20 +366,68 @@ class QuickFrame(ttk.Frame):
         self.refresh_adjust_log()
 
     def refresh_orders(self):
-        self._sku_names = sorted(r["name"] for r in Q.stock_rows(self.store))
-        self._filter_sku_cb()
+        self._load_skus()
         orders = Q.pending_orders(self.store)
         self.order_cb["values"] = [o["order_no"] for o in orders]
+        if self._cur is not None and not any(o["id"] == self._cur["id"] for o in orders):
+            self._cur = None          # 這張單被刪掉或已寄出 → 結束編輯狀態
         lines = Q.pending_lines(self.store)
         out = []
         for ln in lines:
             tags = ("bad",) if ln["available"] < ln["qty"] else ()
             out.append({"iid": str(ln["id"]), "order_no": ln["order_no"], "name": ln["name"],
-                        "series": ln["series"] or "—", "qty": ln["qty"], "stock": ln["stock"],
-                        "avail": ln["available"], "tags": tags,
+                        "qty": ln["qty"], "avail": ln["available"], "tags": tags,
                         "id": ln["id"], "order_id": ln["order_id"], "sku_id": ln["sku_id"]})
         self.qo_table.set_rows(out)
         self.orders_sum.set(f"{len(orders)}張／{len(lines)}條／{sum(l['qty'] for l in lines)}件")
+        self._apply_order_state()
+
+    def _apply_order_state(self):
+        """還沒按「開始訂單」／已按「完成訂單」→ 品牌/系列/SKU/增加 SKU 都不能用、訂單號可以輸入。"""
+        editing = self._cur is not None
+        for w in (self.brand_cb, self.series_cb, self.sku_cb, self.qty_spin, self.btn_add_sku):
+            w.state(["!disabled"] if editing else ["disabled"])
+        self.order_cb.state(["disabled"] if editing else ["!disabled"])
+        self.btn_start.state(["disabled"] if editing else ["!disabled"])
+        self.btn_finish.state(["!disabled"] if editing else ["disabled"])
+        if editing:
+            self.order_var.set(self._cur["order_no"])
+            self.cur_var.set(f"編輯中：{self._cur['order_no']}")
+        else:
+            self.cur_var.set("")
+
+    # ------------------------------------------------- 品牌 → 系列 → SKU 連動
+    def _load_skus(self):
+        self._skus = Q.stock_rows(self.store)
+        brands = sorted({r["brand"] for r in self._skus if r["brand"]},
+                        key=lambda b: (b != "Tangle", b))
+        self.brand_cb["values"] = brands
+        if self.brand_var.get() not in brands:
+            self.brand_var.set(brands[0] if brands else "")
+        self._on_brand_change()
+
+    def _on_brand_change(self):
+        brand = self.brand_var.get()
+        series = sorted({r["series"] for r in self._skus if r["brand"] == brand and r["series"]})
+        self.series_cb["values"] = series
+        if self.series_var.get() not in series:
+            self.series_var.set(series[0] if series else "")
+        self._on_series_change()
+
+    def _on_series_change(self):
+        brand, series = self.brand_var.get(), self.series_var.get()
+        labels: list[str] = []
+        self._sku_map = {}
+        for r in self._skus:
+            if r["brand"] != brand or r["series"] != series:
+                continue
+            name = r["name"]
+            short = name[len(series) + 1:] if series and name.startswith(series + "-") else name
+            labels.append(short)
+            self._sku_map[short] = name
+        self.sku_cb["values"] = labels
+        if self.sku_var.get() not in labels:
+            self.sku_var.set(labels[0] if labels else "")
 
     def refresh_summary(self):
         s = Q.ship_summary(self.store)
@@ -407,13 +477,6 @@ class QuickFrame(ttk.Frame):
             for i, r in enumerate(Q.adjust_log(self.store))])
 
     # ---------------------------------------------------------------- 出庫單操作
-    def _filter_sku_cb(self):
-        kw = self.sku_search_var.get().strip().lower()
-        vals = [n for n in self._sku_names if not kw or kw in n.lower()]
-        self.sku_cb["values"] = vals
-        if self.sku_var.get() not in vals:
-            self.sku_var.set(vals[0] if vals else "")
-
     def _sku_id_by_name(self, name: str) -> int | None:
         row = self.store.conn.execute("SELECT id FROM sku WHERE name=?", (name.strip(),)).fetchone()
         return int(row["id"]) if row else None
@@ -429,36 +492,86 @@ class QuickFrame(ttk.Frame):
             return None
         return q
 
-    def act_add_line(self):
-        """訂單出庫確認：把「訂單號＋SKU＋數量」加進出庫單（沒有的訂單號自動建立）。"""
-        order_no = self.order_var.get().strip()
-        if not order_no:
+    def act_start_order(self):
+        """輸入訂單號 → 開始訂單（一張一張來；按「完成訂單」後才能輸入下一張）。"""
+        if self._cur is not None:
+            messagebox.showinfo("訂單編輯中",
+                                f"訂單 {self._cur['order_no']} 還在編輯。\n"
+                                "加完 SKU 後按「完成訂單」，才可以輸入下一張訂單號。", parent=self.win)
+            return
+        no = self.order_var.get().strip()
+        if not no:
             messagebox.showinfo("訂單號", "請先貼上／輸入訂單號。", parent=self.win)
             return
-        name = self.sku_var.get().strip()
+        try:
+            order = Q.add_order(self.store, no)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("訂單號", str(exc), parent=self.win)
+            return
+        self._cur = {"id": order["id"], "order_no": order["order_no"]}
+        self.refresh_orders()
+        self.win.status_var.set(
+            f"訂單 {order['order_no']}：請依序選 品牌 → 系列 → SKU → 數量，按「＋ 增加 SKU」"
+            "（可以一直加到這張單完成）")
+
+    def act_finish_order(self):
+        """這張訂單的 SKU 都加完了 → 才能輸入下一張訂單號。"""
+        if self._cur is None:
+            return
+        oid, no = self._cur["id"], self._cur["order_no"]
+        row = self.store.conn.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(qty),0) q FROM quick_order_line WHERE order_id=?",
+            (oid,)).fetchone()
+        if not row["n"]:
+            if messagebox.askyesno("還沒有 SKU",
+                                   f"訂單 {no} 還沒有任何 SKU 明細。\n要刪除這張空訂單嗎？",
+                                   parent=self.win):
+                try:
+                    Q.delete_order(self.store, oid)
+                except Exception as exc:  # noqa: BLE001
+                    messagebox.showwarning("無法刪除", str(exc), parent=self.win)
+                    return
+                self._cur = None
+                self.order_var.set("")
+                self.refresh_orders()
+            return
+        self._cur = None
+        self.order_var.set("")
+        self.refresh_orders()
+        self.win.status_var.set(f"訂單 {no} 已完成（{row['n']} 個 SKU／{row['q']} 件）。"
+                                "可以輸入下一張訂單號，或到③總單／寄出")
+
+    def act_add_line(self):
+        """＋ 增加 SKU：把目前選的 品牌→系列→SKU ＋數量 加進「編輯中」的那張訂單（佔用可用庫存）。"""
+        if self._cur is None:
+            messagebox.showinfo("增加 SKU", "請先輸入訂單號並按「開始訂單」。", parent=self.win)
+            return
+        short = self.sku_var.get().strip()
+        name = self._sku_map.get(short, "")
         sku_id = self._sku_id_by_name(name) if name else None
         if sku_id is None:
-            messagebox.showinfo("SKU", "請先選擇 SKU（左邊搜尋框可過濾）。", parent=self.win)
+            messagebox.showinfo("SKU", "請先選 品牌 → 系列 → SKU。", parent=self.win)
             return
         qty = self._qty()
         if qty is None:
             return
+        info = next((r for r in self._skus if r["id"] == sku_id), None)
+        avail = info["available"] if info else 0
+        if qty > avail and not messagebox.askyesno(
+                "可用庫存不足",
+                f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出 {info['pending']}）。\n"
+                f"仍要加入 {qty} 件嗎？", parent=self.win):
+            return
         try:
-            order = Q.add_order(self.store, order_no)
-            info = next((r for r in Q.stock_rows(self.store) if r["id"] == sku_id), None)
-            avail = info["available"] if info else 0
-            if qty > avail and not messagebox.askyesno(
-                    "可用庫存不足",
-                    f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出 {info['pending']}）。\n"
-                    f"仍要加入 {qty} 件嗎？", parent=self.win):
-                return
-            Q.add_line(self.store, order["id"], sku_id, qty)
+            Q.add_line(self.store, self._cur["id"], sku_id, qty)
         except Exception as exc:  # noqa: BLE001
             messagebox.showwarning("無法加入", str(exc), parent=self.win)
             return
         self.qty_var.set("1")
         self.win._mutated("sync: 簡易版出庫單")
-        self.win.status_var.set(f"已加入：訂單 {order_no}｜{name} × {qty}（已佔用可用庫存）")
+        self.win.status_var.set(
+            f"已加入：訂單 {self._cur['order_no']}｜{name} × {qty}。"
+            "可再選下一個 SKU 按「＋ 增加 SKU」，或按「完成訂單」")
 
     def _sel_line(self) -> dict | None:
         row = self.qo_table.selected()
@@ -590,6 +703,8 @@ class QuickFrame(ttk.Frame):
         except Exception as exc:  # noqa: BLE001
             messagebox.showwarning("無法寄出", str(exc), parent=self.win)
             return
+        self._cur = None
+        self.order_var.set("")
         self.win._mutated("sync: 簡易版確定寄出")
         self.nb.select(self.tab_ship)
         self.refresh_shipments()

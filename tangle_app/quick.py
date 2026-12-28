@@ -41,6 +41,7 @@ def stock_rows(store) -> list[dict]:
         stock = int(r["stock"])
         out.append({
             "id": r["id"], "code": r["code"], "name": r["name"], "series": r["series"] or "",
+            "brand": r.get("brand") or "",
             "image_url": r["image_url"] or "",
             "stock": stock, "pending": p, "available": stock - p,
             "last_stocktake_date": r["last_stocktake_date"],
