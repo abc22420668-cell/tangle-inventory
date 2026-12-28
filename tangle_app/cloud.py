@@ -472,20 +472,24 @@ class CloudSync:
             return {"action": "error", "reason": str(exc)}
 
     def pull_inbox(self) -> dict:
-        """收取手機 App 上傳的作業檔（inbox/*.json）→ 套用到庫存 → 歸檔到 inbox_done/。
+        """收取手機 App 上傳的作業檔（inbox/*.json）→ 套用到庫存。
 
         手機端不改資料庫（SQLite 無法合併兩個寫入端），只把「一次入庫／盤點」寫成一個
-        JSON 檔放進 inbox/；這裡逐檔套用（以 session id 去重），再上傳資料庫。
+        JSON 檔放進 inbox/；這裡逐檔套用（以 session id 去重）。
+
+        注意：**套用不等於完成** —— 檔案要等資料庫成功上傳（push）之後才歸檔
+        （見 sync_mobile()／archive_inbox()）。以前一收到就歸檔，遇到上傳衝突時
+        盤點結果就只留在當時那台電腦、雲端與其他台都看不到，檔案也已被搬走無法重試。
         """
         if not self.enabled or not self.client:
-            return {"action": "none", "processed": 0}
+            return {"action": "none", "processed": 0, "files": []}
         if self.readonly:
-            return {"action": "blocked", "processed": 0}
+            return {"action": "blocked", "processed": 0, "files": []}
         items = self.client.list_dir(INBOX_DIR)
         files = sorted((x for x in items
                         if x.get("type") == "file" and str(x.get("name", "")).endswith(".json")),
                        key=lambda x: x.get("name", ""))
-        out = {"action": "ok", "processed": 0, "sessions": [], "errors": []}
+        out = {"action": "ok", "processed": 0, "sessions": [], "errors": [], "files": []}
         for it in files:
             name = it["name"]
             try:
@@ -494,11 +498,9 @@ class CloudSync:
                     continue
                 payload = json.loads(info["content"].decode("utf-8"))
                 rep = self.store.apply_mobile_session(payload)
-                self.client.put(f"{INBOX_DONE}/{name}", info["content"],
-                                f"mobile: 歸檔手機上傳 {name}")
-                self.client.delete(f"{INBOX_DIR}/{name}", info["sha"], f"mobile: 已套用 {name}")
                 out["processed"] += 1
                 out["sessions"].append(rep)
+                out["files"].append({"name": name, "duplicate": bool(rep.get("duplicate"))})
             except Exception as exc:  # noqa: BLE001
                 out["errors"].append({"file": name, "error": str(exc)})
                 try:                  # 壞檔移到 inbox_error/，避免卡住後面的上傳
@@ -512,17 +514,48 @@ class CloudSync:
                     pass
         return out
 
+    def archive_inbox(self, names) -> int:
+        """把已套用的上傳檔歸檔到 inbox_done/ 並從 inbox/ 刪除（只在資料庫成功上傳後呼叫）。"""
+        done = 0
+        for name in names or []:
+            try:
+                info = self.client.get(f"{INBOX_DIR}/{name}")
+                if not info:
+                    continue
+                self.client.put(f"{INBOX_DONE}/{name}", info["content"],
+                                f"mobile: 歸檔手機上傳 {name}")
+                self.client.delete(f"{INBOX_DIR}/{name}", info["sha"], f"mobile: 已套用 {name}")
+                done += 1
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"歸檔 {name} 失敗：{exc}"
+        return done
+
+    def sync_mobile(self) -> dict:
+        """收手機上傳 → 套用 → 上傳資料庫 → **成功後才歸檔**（同步版）。"""
+        rep = self.pull_inbox()
+        if not rep.get("processed"):
+            return rep
+        try:
+            rep["push"] = self.push("mobile: 手機掃碼入庫／盤點")
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = str(exc)
+            rep["push"] = {"action": "error", "reason": str(exc)}
+        if (rep.get("push") or {}).get("action") == "pushed":
+            rep["archived"] = self.archive_inbox([f["name"] for f in rep.get("files", [])])
+            self.publish_catalog()
+        else:
+            # 上傳失敗（衝突／離線）→ 檔案留在 inbox，下一分鐘再試（id 去重，不會重複套用）
+            rep["pending"] = [f["name"] for f in rep.get("files", [])]
+        return rep
+
     def sync_mobile_async(self, on_done=None) -> bool:
-        """（背景）檢查手機上傳：有新檔就套用 → 上傳資料庫 → 更新目錄。"""
+        """（背景）檢查手機上傳：有新檔就套用 → 上傳資料庫 → 成功才歸檔。"""
         if not self.enabled or self.readonly:
             return False
 
         def work():
             try:
-                rep = self.pull_inbox()
-                if rep.get("processed"):
-                    rep["push"] = self.push("mobile: 手機掃碼入庫／盤點")
-                    self.publish_catalog()
+                rep = self.sync_mobile()
             except Exception as exc:  # noqa: BLE001
                 rep = {"action": "error", "reason": str(exc), "processed": 0}
             if on_done:
@@ -551,11 +584,12 @@ class CloudSync:
             out["lock"] = False
         if out.get("lock") and not self.readonly:
             try:
-                inbox = self.pull_inbox()
-                out["inbox"] = inbox
-                if inbox.get("processed"):
-                    out["push"] = self.push("mobile: 手機掃碼入庫／盤點")
-                self.publish_catalog()
+                mb = self.sync_mobile()
+                out["inbox"] = mb
+                if mb.get("push"):
+                    out["push"] = mb["push"]
+                else:
+                    self.publish_catalog()
             except Exception as exc:  # noqa: BLE001
                 out["inbox"] = {"action": "error", "reason": str(exc), "processed": 0}
         return out

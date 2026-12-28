@@ -807,6 +807,11 @@ class MainWindow(tk.Tk):
             msg += f"，新建條碼對照 {binds} 個"
         if unknown:
             msg += f"，{unknown} 筆找不到 SKU 未套用"
+        push = rep.get("push") or {}
+        if push and push.get("action") != "pushed":
+            reason = push.get("reason") or push.get("action") or "未知原因"
+            self.status_var.set(f"{msg}｜⚠ 上傳雲端失敗：{reason}（上傳檔留在雲端，稍後自動重試）")
+            return
         self.status_var.set(msg + "，已上傳雲端")
 
     def _after_mobile_poll(self, rep: dict):

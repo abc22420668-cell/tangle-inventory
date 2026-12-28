@@ -289,6 +289,7 @@ def test_pull_inbox_applies_and_archives(gh, sync_factory):
     a = sync_factory("a", "PC-A")
     sid = a.store.create_sku("測試-手機入庫款", brand="Tangle")
     a.store.set_barcode("6901234567890", sid)
+    a.push("初始上傳")
     a.acquire_lock()
 
     payload = {"id": "phone-001", "kind": "RECEIVE", "operator": "員工A",
@@ -298,15 +299,55 @@ def test_pull_inbox_applies_and_archives(gh, sync_factory):
     a.client.put("inbox/20261218_100000_phone-001.json",
                  json.dumps(payload).encode("utf-8"), "手機上傳")
 
-    rep = a.pull_inbox()
+    rep = a.sync_mobile()                       # 套用 → 上傳 → 成功才歸檔
     assert rep["processed"] == 1 and not rep["errors"]
+    assert rep["push"]["action"] == "pushed"
     assert a.store.balance_of(sid) == 5
     assert "inbox/20261218_100000_phone-001.json" not in gh.files
     assert "inbox_done/20261218_100000_phone-001.json" in gh.files
     # 再收一次：inbox 已空 → 不會重複套用
-    again = a.pull_inbox()
+    again = a.sync_mobile()
     assert again["processed"] == 0
     assert a.store.balance_of(sid) == 5
+
+
+def test_mobile_upload_conflict_keeps_file_in_inbox_and_retries(gh, sync_factory):
+    """上傳衝突時不能先把檔案歸檔（否則盤點結果只留在當時那台電腦、雲端看不到）。"""
+    a = sync_factory("a", "PC-A")
+    sid = a.store.create_sku("測試-手機盤點款", brand="Tangle")
+    a.store.set_barcode("6901234567890", sid)
+    a.push("初始上傳")
+    a.acquire_lock()
+
+    payload = {"id": "phone-777", "kind": "STOCKTAKE", "operator": "員工C",
+               "started_at": "2026-12-28 16:16:32",
+               "lines": [{"barcode": "6901234567890", "qty": 12, "ts": "2026-12-28 16:16:32"}]}
+    a.client.put("inbox/st_phone-777.json", json.dumps(payload).encode("utf-8"), "手機盤點")
+
+    # 另一台也在用，先上傳了 → 遠端資料庫被改過
+    b = sync_factory("b", "PC-B", db_name="b.db")
+    b.pull()
+    b.store.create_sku("b台-新增", brand="Tangle")
+    b.push("B 更新")
+
+    rep = a.sync_mobile()
+    assert rep["processed"] == 1 and rep["push"]["action"] == "conflict"
+    assert rep["pending"] == ["st_phone-777.json"]
+    assert "inbox/st_phone-777.json" in gh.files                     # 檔案還在，等重試
+    assert "inbox_done/st_phone-777.json" not in gh.files
+    assert a.store.balance_of(sid) == 12                            # 本機已套用
+
+    # 使用者採用遠端版本後（force pull）→ 再同步一次：重新套用 + 上傳成功 + 歸檔
+    a.pull(force=True)
+    rep2 = a.sync_mobile()
+    assert rep2["processed"] == 1 and rep2["push"]["action"] == "pushed"
+    assert "inbox/st_phone-777.json" not in gh.files
+    assert "inbox_done/st_phone-777.json" in gh.files
+    assert a.store.balance_of(sid) == 12
+    c = sync_factory("c", "PC-C", db_name="c.db")
+    assert c.pull()["action"] == "pulled"
+    row = [r for r in c.store.overview() if r["name"] == "測試-手機盤點款"][0]
+    assert row["stock"] == 12                                        # 第三台也看得到
 
 
 def test_pull_inbox_bad_payload_moves_to_error(gh, sync_factory):
