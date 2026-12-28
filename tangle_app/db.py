@@ -197,6 +197,25 @@ CREATE TABLE IF NOT EXISTS mobile_line (
 );
 CREATE INDEX IF NOT EXISTS idx_mline_ts ON mobile_line(ts, id);
 CREATE INDEX IF NOT EXISTS idx_mline_sku ON mobile_line(sku_id);
+-- 簡易版 2.0：出庫單（一筆＝一張要寄出的訂單）與明細
+CREATE TABLE IF NOT EXISTS quick_order (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no    TEXT NOT NULL,
+    note        TEXT,
+    created_at  TEXT NOT NULL,
+    shipped_at  TEXT,
+    ship_no     TEXT
+);
+CREATE TABLE IF NOT EXISTS quick_order_line (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES quick_order(id) ON DELETE CASCADE,
+    sku_id      INTEGER NOT NULL REFERENCES sku(id),
+    qty         INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quick_line_order ON quick_order_line(order_id);
+CREATE INDEX IF NOT EXISTS idx_quick_line_sku ON quick_order_line(sku_id);
+CREATE INDEX IF NOT EXISTS idx_quick_order_no ON quick_order(order_no);
 """
 
 

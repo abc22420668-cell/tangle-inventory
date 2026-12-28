@@ -421,3 +421,35 @@ def export_stocktake_day(path: str, store, day: str = "", fields: list[str] | No
     return {"path": path, "day": day, "rows": len(rows), "counted": len(counted),
             "counted_qty": sum(int(r["stock"] or 0) for r in counted),
             "missing": len(missing), "fields": headers}
+
+
+def export_quick_ship_summary(path: str, store, summary: dict | None = None) -> dict:
+    """匯出簡易版「出庫總單」Excel：含出庫日期、依訂單明細、依 SKU 匯總。"""
+    if summary is None:
+        from . import quick as _quick
+        summary = _quick.ship_summary(store)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    detail = [[d["order_no"], d["name"], d["series"] or "", int(d["qty"])] for d in summary["detail"]]
+    _write_sheet(ws, "出庫總單", ["訂單號", "SKU", "系列", "數量"], detail,
+                 widths={"訂單號": 24, "SKU": 30, "系列": 14, "數量": 8})
+    ws2 = wb.create_sheet("依 SKU 匯總")
+    rows2 = [[r["name"], r["series"] or "", int(r["qty"]), int(r["stock"]), int(r["after"]),
+              "不足" if r["short"] else "OK"] for r in summary["by_sku"]]
+    _write_sheet(ws2, "依 SKU 匯總", ["SKU", "系列", "出庫數量", "現有庫存", "出庫後庫存", "檢查"], rows2,
+                 widths={"SKU": 30, "系列": 14, "出庫數量": 10, "現有庫存": 10, "出庫後庫存": 12, "檢查": 8})
+    info = wb.create_sheet("匯出資訊")
+    info.column_dimensions["A"].width = 16
+    info.column_dimensions["B"].width = 70
+    for k, v in [("匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                 ("出庫日期", summary["date"]),
+                 ("訂單數", summary["orders"]), ("明細數", summary["lines"]),
+                 ("總件數", summary["total_qty"]),
+                 ("訂單號", "、".join(summary["order_nos"])),
+                 ("說明", "這是「尚未寄出」的出庫總單（最後確認用）；按下「確定寄出」後才會扣現有庫存。")]:
+        info.append([k, v])
+    for cell in info["A"]:
+        cell.font = Font(bold=True)
+    wb.save(path)
+    return {"path": path, "date": summary["date"], "lines": summary["lines"],
+            "orders": summary["orders"], "qty": summary["total_qty"]}

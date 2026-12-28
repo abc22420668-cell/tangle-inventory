@@ -231,7 +231,10 @@ class MainWindow(tk.Tk):
             os.path.dirname(os.path.abspath(db_path)) or ".", "cloud.json"))
         self.refresh_all()          # 啟動時只讀本機，不上傳
         self._refresh_cloud_status()
+        self.quick = None
+        self.mode = "full"
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.set_mode("simple")     # 啟動一律先開簡易版（乾淨的單頁），可切換完整版
         self.after(400, self._startup_sync)
         self.start_image_prefetch()
         self.after(700, self._poll_images)
@@ -271,6 +274,7 @@ class MainWindow(tk.Tk):
         self.toolbar_buttons = []
         bar = ttk.Frame(self, padding=(8, 6))
         bar.pack(fill="x")
+        self.toolbar = bar
         btns = [
             ("① 匯入初始庫存", lambda: self.act_import("inventory")),
             ("② 匯入已安排訂單", lambda: self.act_import_orders("ALLOCATED")),
@@ -292,6 +296,8 @@ class MainWindow(tk.Tk):
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         self.update_btn = ttk.Button(bar, text="系統更新", command=self.act_check_update)
         self.update_btn.pack(side="left", padx=4)
+        ttk.Button(bar, text="切換簡易版 ⇄", command=lambda: self.set_mode("simple")).pack(
+            side="right", padx=4)
 
     def _build_notebook(self):
         self.nb = ttk.Notebook(self)
@@ -322,6 +328,7 @@ class MainWindow(tk.Tk):
     def _build_status(self):
         bar = ttk.Frame(self, padding=(8, 4))
         bar.pack(fill="x")
+        self.status_bar = bar
         self.status_var = tk.StringVar(value="就緒")
         ttk.Label(bar, textvariable=self.status_var, anchor="w").pack(side="left", fill="x", expand=True)
         self.cloud_var = tk.StringVar(value="")
@@ -1001,6 +1008,38 @@ class MainWindow(tk.Tk):
         } for r in self.store.batches()])
 
     # ------------------------------------------------------------ 動作
+    def set_mode(self, mode: str = "simple"):
+        """切換介面：simple＝簡易版 2.0（單頁）、full＝完整版（原來的 8 個分頁）。"""
+        if mode == "simple":
+            if getattr(self, "quick", None) is None:
+                from .quick_ui import QuickFrame
+                self.quick = QuickFrame(self, self)
+            self.mode = "simple"
+            self.toolbar.pack_forget()
+            self.nb.pack_forget()
+            self.quick.pack(fill="both", expand=True, padx=4, pady=(2, 0), before=self.status_bar)
+            self.config(menu="")
+            self.title(f"{APP_TITLE} 簡易版 v{APP_VERSION}")
+            try:                     # 簡易版直接最大化，畫面剛好一張（小螢幕也不会被切到）
+                self.state("zoomed")
+            except Exception:  # noqa: BLE001
+                pass
+            self.quick.refresh()
+        else:
+            self.mode = "full"
+            if getattr(self, "quick", None) is not None:
+                self.quick.pack_forget()
+            self.toolbar.pack(fill="x", before=self.status_bar)
+            self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 4), before=self.status_bar)
+            self._build_menu()
+            self.title(f"{APP_TITLE} v{APP_VERSION}")
+            try:
+                self.state("normal")
+                self.geometry("1400x860")
+            except Exception:  # noqa: BLE001
+                pass
+            self.refresh_all()
+
     def refresh_all(self):
         self.refresh_inventory()
         self.refresh_need()
@@ -1010,6 +1049,8 @@ class MainWindow(tk.Tk):
         self.refresh_mapping()
         self.refresh_batches()
         self.refresh_mobile()
+        if getattr(self, "quick", None) is not None and getattr(self, "mode", "") == "simple":
+            self.quick.refresh()
 
     @write_action
     def act_import(self, action: str):
@@ -1608,6 +1649,13 @@ class MainWindow(tk.Tk):
                     r = cloud.push("sync: 本機優先上傳")
                     if r.get("action") == "conflict":
                         messagebox.showwarning("仍無法上傳", r.get("reason", ""))
+                        if messagebox.askyesno(
+                                "改用雲端版本",
+                                "本機版本還是傳不上去（雲端比本機新）。\n要改用雲端版本嗎？"
+                                "（本機會先自動備份）"):
+                            r2 = cloud.pull(force=True)
+                            if r2.get("action") == "pulled":
+                                self.refresh_all()
                 else:
                     r = cloud.pull(force=True)
                     if r.get("action") == "pulled":
