@@ -91,7 +91,7 @@ class QuickFrame(ttk.Frame):
         top = ttk.Frame(pw)
         bottom = ttk.Frame(pw)
         pw.add(top, weight=3)
-        pw.add(bottom, weight=2)
+        pw.add(bottom, weight=1)
         self._build_stock(top)
         self._build_orders(bottom)
         self.refresh()
@@ -130,7 +130,7 @@ class QuickFrame(ttk.Frame):
         cols = [("pic", "圖片", 54, "center"), ("name", "SKU", 220, "w"), ("series", "系列", 84, "w"),
                 ("stock", "現有庫存", 72, "center"), ("pending", "待出庫", 62, "center"),
                 ("avail", "可用庫存", 72, "center"), ("date", "最近盤點", 92, "center")]
-        self.stock_table = DataTable(box, cols, height=8, show_tree=True)
+        self.stock_table = DataTable(box, cols, height=14, show_tree=True)
         self.stock_table.pack(fill="both", expand=True, pady=(4, 0))
         self.stock_table.enable_gestures(on_double=lambda r: self.act_adjust())
 
@@ -247,7 +247,7 @@ class QuickFrame(ttk.Frame):
         cols = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 230, "w"), ("series", "系列", 84, "w"),
                 ("qty", "數量", 56, "center"), ("stock", "現有庫存", 70, "center"),
                 ("avail", "可用庫存", 70, "center"), ("created_at", "加入時間", 130, "center")]
-        self.qo_table = DataTable(p, cols, height=6)
+        self.qo_table = DataTable(p, cols, height=5)
         self.qo_table.pack(fill="both", expand=True, padx=6, pady=(2, 6))
 
     def _build_sum_tab(self):
@@ -272,13 +272,13 @@ class QuickFrame(ttk.Frame):
         cols = [("name", "SKU", 190, "w"), ("qty", "出庫數量", 70, "center"),
                 ("stock", "現有庫存", 70, "center"), ("after", "出庫後", 66, "center"),
                 ("check", "檢查", 56, "center")]
-        self.sum_sku_table = DataTable(left, cols, height=6)
+        self.sum_sku_table = DataTable(left, cols, height=5)
         self.sum_sku_table.pack(fill="both", expand=True)
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
         ttk.Label(right, text="依訂單明細").pack(anchor="w")
         cols2 = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 200, "w"), ("qty", "數量", 56, "center")]
-        self.sum_detail_table = DataTable(right, cols2, height=6)
+        self.sum_detail_table = DataTable(right, cols2, height=5)
         self.sum_detail_table.pack(fill="both", expand=True)
 
     def _build_ship_tab(self):
@@ -286,11 +286,11 @@ class QuickFrame(ttk.Frame):
         cols = [("ship_no", "出貨單號", 130, "w"), ("shipped_at", "出貨時間", 150, "center"),
                 ("orders", "訂單數", 70, "center"), ("lines", "明細數", 70, "center"),
                 ("qty", "件數", 70, "center"), ("order_nos", "訂單號", 360, "w")]
-        self.ship_table = DataTable(p, cols, height=5, on_select=self._on_ship_select)
+        self.ship_table = DataTable(p, cols, height=4, on_select=self._on_ship_select)
         self.ship_table.pack(fill="both", expand=True, padx=6, pady=(6, 2))
         cols2 = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 220, "w"), ("series", "系列", 84, "w"),
                  ("qty", "數量", 60, "center")]
-        self.ship_detail_table = DataTable(p, cols2, height=5)
+        self.ship_detail_table = DataTable(p, cols2, height=4)
         self.ship_detail_table.pack(fill="both", expand=True, padx=6, pady=(2, 6))
 
     def _build_adj_tab(self):
