@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections import defaultdict
 
 from . import normalize as nz
@@ -17,6 +18,10 @@ from datetime import datetime
 from .db import connect, now_str, parse_dt
 from .excelio import parse_int, read_sheet, sha256_file
 from .seed import SEED_ALIASES, SEED_NEW_TANGLE, SEED_NON_TANGLE
+
+_SKU_PREFIX_RE = re.compile(
+    r"^(?:tangle|Tangle|TANGLE|扭扭樂|扭扭乐|Swirlz|swirlz|原裝正版|原裝|原装|正版|新款)"
+    r"\s*[-－—_:：\s]*")
 
 KIND_TEXT = {
     "inventory": "初始庫存",
@@ -190,9 +195,23 @@ class Store:
             "UPDATE shipment SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
         moved["shipment_dropped"] = dropped_ship
 
+        # 2b) 條形碼：搬到目標（同一條碼已在目標就丟掉來源那筆，避免重複）
+        moved["barcode"] = 0
+        for b in self.conn.execute("SELECT code FROM sku_barcode WHERE sku_id=?",
+                                   (src_id,)).fetchall():
+            dup = self.conn.execute("SELECT 1 FROM sku_barcode WHERE code=? AND sku_id=?",
+                                    (b["code"], dst_id)).fetchone()
+            if dup:
+                self.conn.execute("DELETE FROM sku_barcode WHERE code=?", (b["code"],))
+            else:
+                self.conn.execute("UPDATE sku_barcode SET sku_id=? WHERE code=?", (dst_id, b["code"]))
+                moved["barcode"] += 1
+
         # 3) 流水與採購：直接搬
         moved["ledger"] = self.conn.execute(
             "UPDATE ledger SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
+        moved["mobile_line"] = self.conn.execute(
+            "UPDATE mobile_line SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
         moved["purchase"] = self.conn.execute(
             "UPDATE purchase SET sku_id=? WHERE sku_id=?", (dst_id, src_id)).rowcount
 
@@ -229,6 +248,8 @@ class Store:
                    image_url: str | None = None, note: str | None = None,
                    brand: str | None = None, series: str | None = None) -> int:
         name = str(name).strip()
+        series = self._clean_series(series)
+        name = self._full_sku_name(name, series)
         norm_name = nz.norm(name)
         row = self.conn.execute("SELECT id FROM sku WHERE norm_name = ?", (norm_name,)).fetchone()
         if row:
@@ -248,6 +269,39 @@ class Store:
         )
         self.conn.commit()
         return cur.lastrowid
+
+    @staticmethod
+    def _clean_series(series) -> str:
+        """系列字樣統一：去空白、去尾巴的「系列／款」（紋理系列 → 紋理）。"""
+        t = str(series or "").strip()
+        if not t:
+            return ""
+        t = re.sub(r"\s+", " ", t).strip()
+        for suf in ("系列", "款"):
+            if len(t) > len(suf) and t.endswith(suf):
+                t = t[: -len(suf)].strip()
+        return t
+
+    @classmethod
+    def _full_sku_name(cls, name: str, series: str) -> str:
+        """SKU 名稱一律用「系列-品項」（第一種寫法）：只給品項名時自動補上系列。
+
+        「雲彩」＋「粉雪」→「雲彩-粉雪」；已經有前綴（雲彩-粉雪）則不變；
+        名稱帶 tangle扭扭樂- 之類的平台前綴時先去掉再接。
+        """
+        name = str(name or "").strip()
+        if not series or not name:
+            return name
+        bare = _SKU_PREFIX_RE.sub("", name).strip()
+        # 名稱開頭就是這個系列（例如「紋理系列-橙紫」「雲彩-粉雪」）→ 換成統一寫法
+        m = re.match(r"^" + re.escape(series) + r"(?:系列|款)?\s*[-－—_:：\s]+(.+)$", bare)
+        if m:
+            return f"{series}-{m.group(1).strip()}"
+        if nz.norm(name).startswith(nz.norm(series) + "-"):
+            return name
+        if nz.norm(bare) == nz.norm(series):
+            return series
+        return f"{series}-{bare}"
 
     def _add_alias(self, raw: str, sku_id: int, source: str, confidence: float | None = None):
         try:
@@ -460,6 +514,14 @@ class Store:
 
     def update_sku(self, sku_id: int, **fields):
         allowed = {"name", "is_tangle", "image_url", "note", "series", "brand"}
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        if "name" in fields or "series" in fields:
+            # 名稱一律「系列-品項」、系列字樣統一（改了名稱就不會再出現「粉雪」這種重複 SKU）
+            cur = self.conn.execute("SELECT name, series FROM sku WHERE id=?", (sku_id,)).fetchone()
+            if cur is not None:
+                ser = self._clean_series(fields["series"]) if "series" in fields else (cur["series"] or "")
+                nm = self._full_sku_name(fields.get("name", cur["name"]), ser)
+                fields["name"], fields["series"] = nm, ser
         sets, vals = [], []
         for k, v in fields.items():
             if k not in allowed:

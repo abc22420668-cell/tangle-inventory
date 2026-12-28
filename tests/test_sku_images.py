@@ -19,9 +19,15 @@ def store(tmp_path):
     return st
 
 
-def _sku(store, name, series=None, image_url=None, brand="Tangle"):
+def _sku(store, name, series=None, image_url=None, brand="Tangle", keep_name=False):
+    """keep_name=True：模擬舊資料（名稱只有品項名，不經 create_sku 自動補系列前綴）。"""
     sid = store.create_sku(name, brand=brand, series=series or name.split("-")[0],
                            image_url=image_url)
+    if keep_name:
+        from tangle_app import normalize as nz
+        store.conn.execute("UPDATE sku SET name=?, norm_name=? WHERE id=?",
+                           (name, nz.norm(name), sid))
+        store.conn.commit()
     code = store.conn.execute("SELECT code FROM sku WHERE id=?", (sid,)).fetchone()["code"]
     return sid, code
 
@@ -231,8 +237,8 @@ def test_apply_without_auto_pick_uses_first_row(store, data):
 def test_swirlz_series_in_series_column_and_unknown_series_plain_item_fallback(store):
     """Swirlz 配圖表：SKU 名稱沒有系列（系列記在 series 欄）；系列寫法不同（璀璨晶鑽 vs 璀璨星鑽）時，
     只接受「名稱就只有品項名」的 SKU。"""
-    bihai, _ = _sku(store, "碧海", series="玉見光變")
-    ice, _ = _sku(store, "冰川", series="璀璨星鑽")
+    bihai, _ = _sku(store, "碧海", series="玉見光變", keep_name=True)
+    ice, _ = _sku(store, "冰川", series="璀璨星鑽", keep_name=True)
     grape, _ = _sku(store, "舒心-葡萄", series="舒心")
     rows = [
         {"row": 2, "name": "原裝 Swirlz正版扭扭樂-玉見光變-碧海", "url": IMG.format("bihai")},
