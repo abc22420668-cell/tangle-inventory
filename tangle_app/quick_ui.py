@@ -1,9 +1,9 @@
-"""簡易版 2.0 介面：一頁乾淨的操作畫面。
+"""簡易版 2.0 介面：小而緊湊的左右兩欄單頁（視窗最多佔螢幕一半）。
 
-① 最新盤點庫存（SKU／圖片／現有庫存，0 也列；未盤點可手動調整並留記錄）
-② 出庫單：貼上訂單號 → 選 SKU＋數量 → 訂單出庫確認（佔用可用庫存）
-③ 出庫總單：全部待寄出訂單的總表（含日期）→ 匯出 Excel
-④ 確定寄出（扣現有庫存、留出貨記錄）／出貨記錄／調整記錄
+左欄 ① 最新盤點庫存（SKU／圖片／現有庫存，0 也列；未盤點可手動調整並留記錄）
+右欄 ② 出庫單（貼訂單號＋SKU＋數量→出庫確認，佔用可用庫存）
+     ③ 出庫總單（含日期，可切換「依訂單明細」／「依 SKU 匯總」）→ 匯出 Excel → 確定寄出
+     ④ 出貨記錄　⑤ 手動調整記錄
 """
 from __future__ import annotations
 
@@ -18,33 +18,43 @@ from .dialogs import BaseDialog
 from .ui import DataTable
 
 FONT = "Microsoft JhengHei UI"
+SMALL_THUMB = (22, 22)
+
+
+def _compact(table: DataTable):
+    """縮小列高，讓小視窗裡塞得下更多列。"""
+    try:
+        table.tree.configure(style="Quick.Treeview")
+    except Exception:  # noqa: BLE001
+        pass
+    return table
 
 
 class AdjustStockDialog(BaseDialog):
     """手動調整某個 SKU 的現有庫存（寫一筆手動調整記錄）。"""
 
     def __init__(self, master, row: dict):
-        super().__init__(master, "手動調整數量", "480x270")
+        super().__init__(master, "手動調整數量", "440x250")
         self.row = row
         self.make_footer()
-        ttk.Label(self, padding=(16, 14, 16, 2), text=row["name"],
-                  font=(FONT, 13, "bold")).pack(anchor="w")
-        ttk.Label(self, padding=(16, 0), foreground="#555",
+        ttk.Label(self, padding=(14, 12, 14, 2), text=row["name"],
+                  font=(FONT, 12, "bold")).pack(anchor="w")
+        ttk.Label(self, padding=(14, 0), foreground="#555",
                   text=(f"系列：{row['series'] or '—'}｜最近盤點：{row['last_stocktake_date'] or '未盤點'}"
-                        f"｜目前現有庫存：{row['stock']}")).pack(anchor="w")
-        frm = ttk.Frame(self, padding=(16, 12))
+                        f"｜現有庫存：{row['stock']}")).pack(anchor="w")
+        frm = ttk.Frame(self, padding=(14, 10))
         frm.pack(fill="x")
-        ttk.Label(frm, text="調整成數量").grid(row=0, column=0, sticky="w", pady=6)
+        ttk.Label(frm, text="調整成數量").grid(row=0, column=0, sticky="w", pady=5)
         self.qty_var = tk.StringVar(value=str(max(0, int(row["stock"]))))
-        sp = ttk.Spinbox(frm, from_=0, to=999999, textvariable=self.qty_var, width=10)
+        sp = ttk.Spinbox(frm, from_=0, to=999999, textvariable=self.qty_var, width=8)
         sp.grid(row=0, column=1, sticky="w", padx=8)
         sp.focus_set()
         sp.select_range(0, "end")
-        ttk.Label(frm, text="原因（選填）").grid(row=1, column=0, sticky="w", pady=6)
+        ttk.Label(frm, text="原因（選填）").grid(row=1, column=0, sticky="w", pady=5)
         self.reason_var = tk.StringVar(value="" if row.get("counted") else "未盤點，先手動調整")
-        ttk.Entry(frm, textvariable=self.reason_var, width=30).grid(row=1, column=1, sticky="w", padx=8)
+        ttk.Entry(frm, textvariable=self.reason_var, width=24).grid(row=1, column=1, sticky="w", padx=8)
         self.hint_var = tk.StringVar()
-        ttk.Label(self, textvariable=self.hint_var, foreground="#0f766e", padding=(16, 4)).pack(anchor="w")
+        ttk.Label(self, textvariable=self.hint_var, foreground="#0f766e", padding=(14, 2)).pack(anchor="w")
         self.qty_var.trace_add("write", lambda *_: self._hint())
         self._hint()
         ttk.Button(self.footer, text="取消", command=self.destroy).pack(side="right")
@@ -61,8 +71,7 @@ class AdjustStockDialog(BaseDialog):
         if d == 0:
             self.hint_var.set("數量沒有變")
         else:
-            self.hint_var.set(f"調整後 {new}（{'增加' if d > 0 else '減少'} {abs(d)} 件，"
-                              "會留下一筆手動調整記錄）")
+            self.hint_var.set(f"調整後 {new}（{'增加' if d > 0 else '減少'} {abs(d)} 件，會留一筆調整記錄）")
 
     def _ok(self):
         try:
@@ -78,60 +87,85 @@ class AdjustStockDialog(BaseDialog):
 
 
 class QuickFrame(ttk.Frame):
-    """簡易版主畫面。"""
+    """簡易版主畫面（左右兩欄）。"""
 
     def __init__(self, master, win):
         super().__init__(master)
         self.win = win
         self.store = win.store
         self._sku_names: list[str] = []
+        self._setup_style()
         self._build_header()
-        pw = ttk.Panedwindow(self, orient="vertical")
-        pw.pack(fill="both", expand=True, padx=2, pady=2)
-        top = ttk.Frame(pw)
-        bottom = ttk.Frame(pw)
-        pw.add(top, weight=3)
-        pw.add(bottom, weight=1)
-        self._build_stock(top)
-        self._build_orders(bottom)
+        pw = ttk.Panedwindow(self, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=2, pady=1)
+        left = ttk.Frame(pw)
+        right = ttk.Frame(pw)
+        pw.add(left, weight=1)
+        pw.add(right, weight=1)
+        self.pw = pw
+        self._build_stock(left)
+        self._build_orders(right)
         self.refresh()
+        self.after(150, self._init_sash)
+
+    def _init_sash(self):
+        """左右欄一開始就差不多各半（左邊庫存表占 46%）。"""
+        try:
+            w = self.pw.winfo_width()
+            if w > 200:
+                self.pw.sashpos(0, int(w * 0.46))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _setup_style(self):
+        st = ttk.Style(self)
+        try:
+            st.configure("Quick.Treeview", font=(FONT, 9), rowheight=26)
+            st.configure("Quick.Treeview.Heading", font=(FONT, 9, "bold"), padding=(2, 1))
+            st.configure("Quick.TLabel", font=(FONT, 9), padding=(2, 0))
+            st.configure("Quick.TButton", font=(FONT, 9), padding=(4, 2))
+            st.configure("Quick.TNotebook.Tab", font=(FONT, 9), padding=(8, 3))
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------------------------------------------------------------- 抬頭
     def _build_header(self):
-        bar = ttk.Frame(self, padding=(8, 6, 8, 2))
+        bar = ttk.Frame(self, padding=(6, 3, 6, 1))
         bar.pack(fill="x")
-        ttk.Label(bar, text="Tangle 簡易版", font=(FONT, 15, "bold")).pack(side="left")
+        ttk.Label(bar, text="Tangle 簡易版", style="Quick.TLabel",
+                  font=(FONT, 11, "bold")).pack(side="left")
         self.head_var = tk.StringVar()
-        ttk.Label(bar, textvariable=self.head_var, foreground="#555").pack(side="left", padx=12)
-        self.mode_btn = ttk.Button(bar, text="切換完整版 →", command=lambda: self.win.set_mode("full"))
-        self.mode_btn.pack(side="right")
+        ttk.Label(bar, textvariable=self.head_var, foreground="#666",
+                  style="Quick.TLabel").pack(side="left", padx=8)
+        ttk.Button(bar, text="完整版 →", style="Quick.TButton",
+                   command=lambda: self.win.set_mode("full")).pack(side="right")
 
     # ---------------------------------------------------------------- ① 庫存
     def _build_stock(self, parent):
-        box = ttk.LabelFrame(parent, text=" ① 最新盤點庫存（所有 SKU，庫存 0 也列；黃底＝未盤點，可手動調整） ",
-                             padding=(8, 4))
+        box = ttk.LabelFrame(parent, text=" ① 最新盤點庫存（黃底＝未盤點） ", padding=(4, 2))
         box.pack(fill="both", expand=True)
         bar = ttk.Frame(box)
         bar.pack(fill="x")
-        ttk.Label(bar, text="搜尋").pack(side="left")
+        ttk.Label(bar, text="搜尋", style="Quick.TLabel").pack(side="left")
         self.search_var = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.search_var, width=18).pack(side="left", padx=4)
+        ttk.Entry(bar, textvariable=self.search_var, width=8).pack(side="left", padx=2)
         self.search_var.trace_add("write", lambda *_: self.refresh_stock())
-        ttk.Label(bar, text="顯示").pack(side="left", padx=(6, 0))
         self.filter_var = tk.StringVar(value="全部")
-        cb = ttk.Combobox(bar, textvariable=self.filter_var, state="readonly", width=10,
-                          values=["全部", "未盤點", "已盤點", "缺貨（0）"])
-        cb.pack(side="left", padx=4)
+        cb = ttk.Combobox(bar, textvariable=self.filter_var, state="readonly", width=7,
+                          values=["全部", "未盤點", "已盤點", "缺貨0"])
+        cb.pack(side="left", padx=2)
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_stock())
-        ttk.Button(bar, text="手動調整數量…", command=self.act_adjust).pack(side="left", padx=6)
+        ttk.Button(bar, text="調整數量…", style="Quick.TButton",
+                   command=self.act_adjust).pack(side="left", padx=2)
         self.stock_sum = tk.StringVar()
-        ttk.Label(bar, textvariable=self.stock_sum, foreground="#0f766e").pack(side="right")
+        ttk.Label(box, textvariable=self.stock_sum, foreground="#0f766e",
+                  style="Quick.TLabel").pack(anchor="w")
 
-        cols = [("pic", "圖片", 54, "center"), ("name", "SKU", 220, "w"), ("series", "系列", 84, "w"),
-                ("stock", "現有庫存", 72, "center"), ("pending", "待出庫", 62, "center"),
-                ("avail", "可用庫存", 72, "center"), ("date", "最近盤點", 92, "center")]
-        self.stock_table = DataTable(box, cols, height=14, show_tree=True)
-        self.stock_table.pack(fill="both", expand=True, pady=(4, 0))
+        cols = [("pic", "圖", 34, "center"), ("name", "SKU", 110, "w"), ("series", "系列", 48, "w"),
+                ("stock", "現有", 34, "center"), ("avail", "可用", 34, "center"),
+                ("date", "最近盤點", 56, "center")]
+        self.stock_table = _compact(DataTable(box, cols, height=14, show_tree=True))
+        self.stock_table.pack(fill="both", expand=True, pady=(1, 0))
         self.stock_table.enable_gestures(on_double=lambda r: self.act_adjust())
 
     def refresh_stock(self):
@@ -152,7 +186,7 @@ class QuickFrame(ttk.Frame):
                 continue
             if flt == "已盤點" and not r["counted"]:
                 continue
-            if flt == "缺貨（0）" and r["stock"] > 0:
+            if flt == "缺貨0" and r["stock"] > 0:
                 continue
             tags = []
             if r["stock"] < 0:
@@ -167,10 +201,10 @@ class QuickFrame(ttk.Frame):
                         "name": r["name"], "series": r["series"] or "—",
                         "stock": r["stock"], "pending": r["pending"] or "",
                         "avail": r["available"],
-                        "date": r["last_stocktake_date"] or "未盤點",
+                        "date": (r["last_stocktake_date"][5:] if r["last_stocktake_date"] else "未盤點"),
                         "image_url": r["image_url"], "tags": tuple(tags)})
-        self.stock_table.set_rows(out, image_resolver=lambda r: self.win.photo(r["image_url"]))
-        self.stock_sum.set(f"共 {len(rows)} 個 SKU｜未盤點 {n_unc}｜庫存 0：{n_zero}")
+        self.stock_table.set_rows(out, image_resolver=lambda r: self.win.photo(r["image_url"], SMALL_THUMB))
+        self.stock_sum.set(f"共 {len(rows)} SKU｜未盤點 {n_unc}｜庫存0：{n_zero}")
 
     def act_adjust(self):
         row = self.stock_table.selected()
@@ -197,19 +231,19 @@ class QuickFrame(ttk.Frame):
         else:
             self.win.status_var.set(f"{info['name']} 數量沒有變（{rep['after']}）")
 
-    # ---------------------------------------------------------------- ②③④ 出庫
+    # ---------------------------------------------------------------- 右欄：出庫
     def _build_orders(self, parent):
-        nb = ttk.Notebook(parent)
+        nb = ttk.Notebook(parent, style="Quick.TNotebook")
         nb.pack(fill="both", expand=True)
         self.nb = nb
         self.tab_qo = ttk.Frame(nb)
         self.tab_sum = ttk.Frame(nb)
         self.tab_ship = ttk.Frame(nb)
         self.tab_adj = ttk.Frame(nb)
-        nb.add(self.tab_qo, text=" ② 出庫單（待寄出） ")
-        nb.add(self.tab_sum, text=" ③ 出庫總單／確定寄出 ")
+        nb.add(self.tab_qo, text=" ② 出庫單 ")
+        nb.add(self.tab_sum, text=" ③ 總單／寄出 ")
         nb.add(self.tab_ship, text=" ④ 出貨記錄 ")
-        nb.add(self.tab_adj, text=" ⑤ 手動調整記錄 ")
+        nb.add(self.tab_adj, text=" ⑤ 調整記錄 ")
         self._build_qo_tab()
         self._build_sum_tab()
         self._build_ship_tab()
@@ -217,93 +251,92 @@ class QuickFrame(ttk.Frame):
 
     def _build_qo_tab(self):
         p = self.tab_qo
-        bar = ttk.Frame(p, padding=(6, 6, 6, 2))
-        bar.pack(fill="x")
-        ttk.Label(bar, text="訂單號").pack(side="left")
+        r1 = ttk.Frame(p, padding=(4, 4, 4, 0))
+        r1.pack(fill="x")
+        ttk.Label(r1, text="訂單號", style="Quick.TLabel").pack(side="left")
         self.order_var = tk.StringVar()
-        self.order_cb = ttk.Combobox(bar, textvariable=self.order_var, width=20)
-        self.order_cb.pack(side="left", padx=4)
-        ttk.Label(bar, text="SKU").pack(side="left", padx=(8, 0))
+        self.order_cb = ttk.Combobox(r1, textvariable=self.order_var, width=13)
+        self.order_cb.pack(side="left", padx=2)
+        ttk.Label(r1, text="數量", style="Quick.TLabel").pack(side="left", padx=(4, 0))
+        self.qty_var = tk.StringVar(value="1")
+        ttk.Spinbox(r1, from_=1, to=99999, textvariable=self.qty_var, width=4).pack(side="left", padx=2)
+        ttk.Button(r1, text="出庫確認加入", style="Quick.TButton",
+                   command=self.act_add_line).pack(side="left", padx=3)
+
+        r2 = ttk.Frame(p, padding=(4, 2, 4, 0))
+        r2.pack(fill="x")
+        ttk.Label(r2, text="SKU", style="Quick.TLabel").pack(side="left")
         self.sku_search_var = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.sku_search_var, width=10).pack(side="left", padx=4)
+        ttk.Entry(r2, textvariable=self.sku_search_var, width=7).pack(side="left", padx=2)
         self.sku_search_var.trace_add("write", lambda *_: self._filter_sku_cb())
         self.sku_var = tk.StringVar()
-        self.sku_cb = ttk.Combobox(bar, textvariable=self.sku_var, width=24, state="readonly")
-        self.sku_cb.pack(side="left", padx=4)
-        ttk.Label(bar, text="數量").pack(side="left", padx=(8, 0))
-        self.qty_var = tk.StringVar(value="1")
-        ttk.Spinbox(bar, from_=1, to=99999, textvariable=self.qty_var, width=6).pack(side="left", padx=4)
-        ttk.Button(bar, text="訂單出庫確認：加入明細", command=self.act_add_line).pack(side="left", padx=6)
+        self.sku_cb = ttk.Combobox(r2, textvariable=self.sku_var, width=18, state="readonly")
+        self.sku_cb.pack(side="left", padx=2)
 
-        bar2 = ttk.Frame(p, padding=(6, 0, 6, 2))
-        bar2.pack(fill="x")
-        ttk.Button(bar2, text="修改數量…", command=self.act_edit_line).pack(side="left")
-        ttk.Button(bar2, text="刪除明細", command=self.act_del_line).pack(side="left", padx=6)
-        ttk.Button(bar2, text="刪除整張訂單", command=self.act_del_order).pack(side="left")
-        ttk.Button(bar2, text="修改訂單號…", command=self.act_rename_order).pack(side="left", padx=6)
+        r3 = ttk.Frame(p, padding=(4, 2, 4, 0))
+        r3.pack(fill="x")
+        ttk.Button(r3, text="改數量", style="Quick.TButton", command=self.act_edit_line).pack(side="left")
+        ttk.Button(r3, text="刪明細", style="Quick.TButton", command=self.act_del_line).pack(side="left", padx=3)
+        ttk.Button(r3, text="刪整單", style="Quick.TButton", command=self.act_del_order).pack(side="left")
+        ttk.Button(r3, text="改單號", style="Quick.TButton", command=self.act_rename_order).pack(side="left", padx=3)
         self.orders_sum = tk.StringVar()
-        ttk.Label(bar2, textvariable=self.orders_sum, foreground="#0f766e").pack(side="right")
+        ttk.Label(r3, textvariable=self.orders_sum, foreground="#0f766e",
+                  style="Quick.TLabel").pack(side="right")
 
-        cols = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 230, "w"), ("series", "系列", 84, "w"),
-                ("qty", "數量", 56, "center"), ("stock", "現有庫存", 70, "center"),
-                ("avail", "可用庫存", 70, "center"), ("created_at", "加入時間", 130, "center")]
-        self.qo_table = DataTable(p, cols, height=5)
-        self.qo_table.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        cols = [("order_no", "訂單號", 100, "w"), ("name", "SKU", 140, "w"),
+                ("qty", "數量", 36, "center"), ("avail", "可用", 40, "center")]
+        self.qo_table = _compact(DataTable(p, cols, height=8))
+        self.qo_table.pack(fill="both", expand=True, padx=4, pady=(2, 4))
 
     def _build_sum_tab(self):
         p = self.tab_sum
-        bar = ttk.Frame(p, padding=(6, 6, 6, 2))
+        bar = ttk.Frame(p, padding=(4, 4, 4, 0))
         bar.pack(fill="x")
         self.sum_head = tk.StringVar()
-        ttk.Label(bar, textvariable=self.sum_head, font=(FONT, 10, "bold")).pack(side="left")
-        ttk.Button(bar, text="確定寄出（扣現有庫存）", command=self.act_ship).pack(side="right")
-        ttk.Button(bar, text="匯出總單 Excel…", command=self.act_export_sum).pack(side="right", padx=6)
-        self.sum_warn = tk.StringVar()
-        ttk.Label(p, textvariable=self.sum_warn, foreground="#B3261E", padding=(8, 0, 8, 2)).pack(anchor="w")
+        ttk.Label(bar, textvariable=self.sum_head, style="Quick.TLabel").pack(side="left")
+        ttk.Button(bar, text="確定寄出", style="Quick.TButton",
+                   command=self.act_ship).pack(side="right")
+        ttk.Button(bar, text="匯出Excel", style="Quick.TButton",
+                   command=self.act_export_sum).pack(side="right", padx=3)
 
-        body = ttk.Frame(p, padding=(6, 2))
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
-        left = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        ttk.Label(left, text="依 SKU 匯總（出庫後庫存）").pack(anchor="w")
-        cols = [("name", "SKU", 190, "w"), ("qty", "出庫數量", 70, "center"),
-                ("stock", "現有庫存", 70, "center"), ("after", "出庫後", 66, "center"),
-                ("check", "檢查", 56, "center")]
-        self.sum_sku_table = DataTable(left, cols, height=5)
-        self.sum_sku_table.pack(fill="both", expand=True)
-        right = ttk.Frame(body)
-        right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        ttk.Label(right, text="依訂單明細").pack(anchor="w")
-        cols2 = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 200, "w"), ("qty", "數量", 56, "center")]
-        self.sum_detail_table = DataTable(right, cols2, height=5)
-        self.sum_detail_table.pack(fill="both", expand=True)
+        bar2 = ttk.Frame(p, padding=(4, 1, 4, 0))
+        bar2.pack(fill="x")
+        self.sum_mode = tk.StringVar(value="detail")
+        ttk.Radiobutton(bar2, text="依訂單明細", value="detail", variable=self.sum_mode,
+                        command=self.refresh_summary, style="Quick.TRadiobutton").pack(side="left")
+        ttk.Radiobutton(bar2, text="依 SKU 匯總", value="sku", variable=self.sum_mode,
+                        command=self.refresh_summary, style="Quick.TRadiobutton").pack(side="left", padx=4)
+        self.sum_warn = tk.StringVar()
+        ttk.Label(bar2, textvariable=self.sum_warn, foreground="#B3261E",
+                  style="Quick.TLabel").pack(side="right")
+
+        cols = [("c1", "訂單號", 104, "w"), ("name", "SKU", 116, "w"), ("c2", "數量", 32, "center"),
+                ("c3", "", 44, "center"), ("c4", "", 38, "center"), ("c5", "", 40, "center")]
+        self.sum_table = _compact(DataTable(p, cols, height=12))
+        self.sum_table.pack(fill="both", expand=True, padx=4, pady=(2, 4))
 
     def _build_ship_tab(self):
         p = self.tab_ship
-        cols = [("ship_no", "出貨單號", 130, "w"), ("shipped_at", "出貨時間", 150, "center"),
-                ("orders", "訂單數", 70, "center"), ("lines", "明細數", 70, "center"),
-                ("qty", "件數", 70, "center"), ("order_nos", "訂單號", 360, "w")]
-        self.ship_table = DataTable(p, cols, height=4, on_select=self._on_ship_select)
-        self.ship_table.pack(fill="both", expand=True, padx=6, pady=(6, 2))
-        cols2 = [("order_no", "訂單號", 130, "w"), ("name", "SKU", 220, "w"), ("series", "系列", 84, "w"),
-                 ("qty", "數量", 60, "center")]
-        self.ship_detail_table = DataTable(p, cols2, height=4)
-        self.ship_detail_table.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        cols = [("ship_no", "出貨單號", 90, "w"), ("shipped_at", "出貨時間", 112, "center"),
+                ("orders", "單", 26, "center"), ("qty", "件數", 36, "center"),
+                ("order_nos", "訂單號", 180, "w")]
+        self.ship_table = _compact(DataTable(p, cols, height=5, on_select=self._on_ship_select))
+        self.ship_table.pack(fill="both", expand=True, padx=4, pady=(4, 1))
+        cols2 = [("order_no", "訂單號", 100, "w"), ("name", "SKU", 150, "w"), ("qty", "數量", 36, "center")]
+        self.ship_detail_table = _compact(DataTable(p, cols2, height=5))
+        self.ship_detail_table.pack(fill="both", expand=True, padx=4, pady=(1, 4))
 
     def _build_adj_tab(self):
         p = self.tab_adj
-        cols = [("ts", "時間", 150, "center"), ("name", "SKU", 230, "w"), ("series", "系列", 84, "w"),
-                ("qty", "調整", 66, "center"), ("note", "原因／備註", 330, "w")]
-        self.adj_table = DataTable(p, cols, height=10)
-        self.adj_table.pack(fill="both", expand=True, padx=6, pady=6)
+        cols = [("ts", "時間", 112, "center"), ("name", "SKU", 140, "w"),
+                ("qty", "調整", 38, "center"), ("note", "原因／備註", 190, "w")]
+        self.adj_table = _compact(DataTable(p, cols, height=12))
+        self.adj_table.pack(fill="both", expand=True, padx=4, pady=4)
 
     # ---------------------------------------------------------------- 更新
     def refresh(self):
-        self.head_var.set(f"{datetime.now().strftime('%Y-%m-%d %H:%M')}｜"
-                          f"待寄出 {Q.ship_summary(self.store)['orders']} 張訂單")
+        self.head_var.set(f"{datetime.now().strftime('%m-%d %H:%M')}｜待寄出 "
+                          f"{Q.ship_summary(self.store)['orders']} 張")
         self.refresh_stock()
         self.refresh_orders()
         self.refresh_summary()
@@ -311,8 +344,7 @@ class QuickFrame(ttk.Frame):
         self.refresh_adjust_log()
 
     def refresh_orders(self):
-        names = sorted(r["name"] for r in Q.stock_rows(self.store))
-        self._sku_names = names
+        self._sku_names = sorted(r["name"] for r in Q.stock_rows(self.store))
         self._filter_sku_cb()
         orders = Q.pending_orders(self.store)
         self.order_cb["values"] = [o["order_no"] for o in orders]
@@ -322,38 +354,34 @@ class QuickFrame(ttk.Frame):
             tags = ("bad",) if ln["available"] < ln["qty"] else ()
             out.append({"iid": str(ln["id"]), "order_no": ln["order_no"], "name": ln["name"],
                         "series": ln["series"] or "—", "qty": ln["qty"], "stock": ln["stock"],
-                        "avail": ln["available"], "created_at": ln["created_at"], "tags": tags,
+                        "avail": ln["available"], "tags": tags,
                         "id": ln["id"], "order_id": ln["order_id"], "sku_id": ln["sku_id"]})
         self.qo_table.set_rows(out)
-        self.orders_sum.set(f"待寄出 {len(orders)} 張訂單／{len(lines)} 條明細／共 "
-                            f"{sum(l['qty'] for l in lines)} 件")
+        self.orders_sum.set(f"{len(orders)}張／{len(lines)}條／{sum(l['qty'] for l in lines)}件")
 
     def refresh_summary(self):
         s = Q.ship_summary(self.store)
-        self.sum_head.set(f"出庫總單｜出庫日期 {s['date']}｜{s['orders']} 張訂單、{s['lines']} 條明細、"
-                          f"共 {s['total_qty']} 件")
-        rows = []
-        for r in s["by_sku"]:
-            rows.append({"iid": str(r["sku_id"]), "name": r["name"], "qty": r["qty"],
-                         "stock": r["stock"], "after": r["after"],
-                         "check": "不足" if r["short"] else "OK",
-                         "tags": ("bad",) if r["short"] else ("ok",)})
-        self.sum_sku_table.set_rows(rows)
-        self.sum_detail_table.set_rows([
-            {"iid": f"{i}", "order_no": d["order_no"], "name": d["name"], "qty": d["qty"]}
-            for i, d in enumerate(s["detail"])])
+        self.sum_head.set(f"出庫日期 {s['date']}｜{s['orders']}張 {s['lines']}條 {s['total_qty']}件")
+        if self.sum_mode.get() == "sku":
+            rows = [{"iid": str(r["sku_id"]), "c1": "現有 " + str(r["stock"]), "name": r["name"],
+                     "c2": r["qty"], "c3": "→ " + str(r["after"]), "c4": "不足" if r["short"] else "OK",
+                     "c5": r["series"], "tags": ("bad",) if r["short"] else ("ok",)}
+                    for r in s["by_sku"]]
+        else:
+            rows = [{"iid": str(i), "c1": d["order_no"], "name": d["name"], "c2": d["qty"],
+                     "c3": d["series"], "c4": "", "c5": ""}
+                    for i, d in enumerate(s["detail"])]
+        self.sum_table.set_rows(rows)
         if s["short"]:
-            names = "、".join(r["name"] for r in s["short"][:6])
-            self.sum_warn.set(f"⚠ 出庫後會變負的 SKU：{names}（{len(s['short'])} 個）— "
-                              "請先確認現有庫存或先盤點")
+            self.sum_warn.set("⚠ 不足：" + "、".join(r["name"] for r in s["short"][:3]))
         else:
             self.sum_warn.set("")
 
     def refresh_shipments(self):
         rows = []
-        for i, s in enumerate(Q.shipments(self.store)):
+        for s in Q.shipments(self.store):
             rows.append({"iid": s["ship_no"], "ship_no": s["ship_no"], "shipped_at": s["shipped_at"],
-                         "orders": s["orders"], "lines": s["lines"], "qty": s["qty"],
+                         "orders": s["orders"], "qty": s["qty"],
                          "order_nos": "、".join(s["order_nos"])})
         self.ship_table.set_rows(rows)
         if rows:
@@ -361,7 +389,7 @@ class QuickFrame(ttk.Frame):
             keep = self.ship_table.tree.selection()
             iid = keep[0] if keep and keep[0] in kids else kids[0]
             self.ship_table.tree.selection_set(iid)
-            self._on_ship_select(self.ship_table.row(iid))     # 自動展開最新一筆的出貨明細
+            self._on_ship_select(self.ship_table.row(iid))
         else:
             self.ship_detail_table.set_rows([])
 
@@ -369,13 +397,12 @@ class QuickFrame(ttk.Frame):
         if not row:
             return
         self.ship_detail_table.set_rows([
-            {"iid": f"{i}", "order_no": d["order_no"], "name": d["name"],
-             "series": d["series"] or "—", "qty": d["qty"]}
+            {"iid": f"{i}", "order_no": d["order_no"], "name": d["name"], "qty": d["qty"]}
             for i, d in enumerate(Q.shipment_lines(self.store, row["ship_no"]))])
 
     def refresh_adjust_log(self):
         self.adj_table.set_rows([
-            {"iid": str(i), "ts": r["ts"], "name": r["name"], "series": r["series"] or "—",
+            {"iid": str(i), "ts": r["ts"], "name": r["name"],
              "qty": f"{int(r['qty']):+d}", "note": r["note"] or ""}
             for i, r in enumerate(Q.adjust_log(self.store))])
 
@@ -411,7 +438,7 @@ class QuickFrame(ttk.Frame):
         name = self.sku_var.get().strip()
         sku_id = self._sku_id_by_name(name) if name else None
         if sku_id is None:
-            messagebox.showinfo("SKU", "請先選擇 SKU（可用左邊的搜尋框過濾）。", parent=self.win)
+            messagebox.showinfo("SKU", "請先選擇 SKU（左邊搜尋框可過濾）。", parent=self.win)
             return
         qty = self._qty()
         if qty is None:
@@ -422,7 +449,7 @@ class QuickFrame(ttk.Frame):
             avail = info["available"] if info else 0
             if qty > avail and not messagebox.askyesno(
                     "可用庫存不足",
-                    f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出庫 {info['pending']}）。\n"
+                    f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出 {info['pending']}）。\n"
                     f"仍要加入 {qty} 件嗎？", parent=self.win):
                 return
             Q.add_line(self.store, order["id"], sku_id, qty)
@@ -477,17 +504,15 @@ class QuickFrame(ttk.Frame):
         row = self.qo_table.selected()
         order_no = row["order_no"] if row else self.order_var.get().strip()
         if not order_no:
-            messagebox.showinfo("刪除整張訂單", "請先在明細表點選該訂單的任一列（或在訂單號欄輸入）。",
-                                parent=self.win)
+            messagebox.showinfo("刪整單", "請先在明細表點選該訂單的任一列（或在訂單號欄輸入）。", parent=self.win)
             return
         o = Q.find_order(self.store, order_no)
         if not o:
-            messagebox.showinfo("刪除整張訂單", f"找不到出庫單「{order_no}」。", parent=self.win)
+            messagebox.showinfo("刪整單", f"找不到出庫單「{order_no}」。", parent=self.win)
             return
         lines = self.store.conn.execute(
             "SELECT COUNT(*) n FROM quick_order_line WHERE order_id=?", (o["id"],)).fetchone()["n"]
-        if not messagebox.askyesno("刪除整張訂單",
-                                   f"刪除訂單 {order_no}（{lines} 條明細）？整張單會移除。", parent=self.win):
+        if not messagebox.askyesno("刪除整張訂單", f"刪除訂單 {order_no}（{lines} 條明細）？", parent=self.win):
             return
         try:
             Q.delete_order(self.store, o["id"])
@@ -501,11 +526,11 @@ class QuickFrame(ttk.Frame):
         row = self.qo_table.selected()
         old_no = row["order_no"] if row else self.order_var.get().strip()
         if not old_no:
-            messagebox.showinfo("修改訂單號", "請先點選要改的明細（或在訂單號欄輸入）。", parent=self.win)
+            messagebox.showinfo("改單號", "請先點選要改的明細（或在訂單號欄輸入）。", parent=self.win)
             return
         o = Q.find_order(self.store, old_no)
         if not o:
-            messagebox.showinfo("修改訂單號", f"找不到出庫單「{old_no}」。", parent=self.win)
+            messagebox.showinfo("改單號", f"找不到出庫單「{old_no}」。", parent=self.win)
             return
         from tkinter import simpledialog
         new_no = simpledialog.askstring("修改訂單號", f"訂單 {old_no} 改成：", parent=self.win,
@@ -573,4 +598,3 @@ class QuickFrame(ttk.Frame):
             f"出貨單號：{rep['ship_no']}\n出貨時間：{rep['shipped_at']}\n"
             f"訂單 {rep['orders']} 張、{rep['lines']} 條明細、共 {rep['total_qty']} 件\n"
             "已從現有庫存扣除，出貨記錄已保存。", parent=self.win)
-

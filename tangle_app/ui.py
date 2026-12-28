@@ -1020,8 +1020,12 @@ class MainWindow(tk.Tk):
             self.quick.pack(fill="both", expand=True, padx=4, pady=(2, 0), before=self.status_bar)
             self.config(menu="")
             self.title(f"{APP_TITLE} 簡易版 v{APP_VERSION}")
-            try:                     # 簡易版直接最大化，畫面剛好一張（小螢幕也不会被切到）
-                self.state("zoomed")
+            try:                     # 簡易版視窗不超過螢幕一半（左右各半邊可以放別的視窗）
+                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                w, h = max(760, sw // 2), max(470, sh // 2)
+                self.state("normal")
+                self.minsize(720, 440)
+                self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
             except Exception:  # noqa: BLE001
                 pass
             self.quick.refresh()
@@ -1035,6 +1039,7 @@ class MainWindow(tk.Tk):
             self.title(f"{APP_TITLE} v{APP_VERSION}")
             try:
                 self.state("normal")
+                self.minsize(1200, 720)
                 self.geometry("1400x860")
             except Exception:  # noqa: BLE001
                 pass
