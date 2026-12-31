@@ -1656,32 +1656,11 @@ class MainWindow(tk.Tk):
             kb = pull.get("bytes", 0) // 1024
             self.status_var.set(f"已從雲端下載最新資料庫（{kb} KB）")
         elif pull.get("action") == "conflict":
-            self.status_var.set("雲端有更新，但本機也有未上傳變更")
-            yes = messagebox.askyesno(
-                "雲端有其他更新",
-                "雲端資料比你上次同步的版本新，而這台電腦也有未上傳的變更。\n\n"
-                "要「先上傳本機版本」嗎？\n"
-                "選『是』＝上傳本機（雲端舊資料會被這次上傳取代）\n"
-                "選『否』＝下載雲端版本（本機會先自動備份）")
-            try:
-                if yes:
-                    r = cloud.push("sync: 本機優先上傳")
-                    if r.get("action") == "conflict":
-                        messagebox.showwarning("仍無法上傳", r.get("reason", ""))
-                        if messagebox.askyesno(
-                                "改用雲端版本",
-                                "本機版本還是傳不上去（雲端比本機新）。\n要改用雲端版本嗎？"
-                                "（本機會先自動備份）"):
-                            r2 = cloud.pull(force=True)
-                            if r2.get("action") == "pulled":
-                                self.refresh_all()
-                else:
-                    r = cloud.pull(force=True)
-                    if r.get("action") == "pulled":
-                        self.refresh_all()
-                        messagebox.showinfo("已下載", "已採用雲端版本（本機原檔已備份在 backups 資料夾）。")
-            except Exception as exc:
-                messagebox.showerror("同步失敗", str(exc))
+            # 舊流程（正常情況下 startup_sync 已用 force_pull 直接下載雲端最新，不會走到這裡）
+            self.status_var.set("雲端有更新，直接下載雲端最新版（本機舊版已備份）")
+            r = cloud.pull(force=True)
+            if r.get("action") == "pulled":
+                self.refresh_all()
         elif pull.get("action") == "none":
             self.status_var.set(f"雲端已是最新（{datetime.now().strftime('%H:%M')}）")
         elif pull.get("action") == "error":

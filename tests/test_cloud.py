@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -382,3 +383,24 @@ def test_startup_sync_processes_inbox_then_pushes(gh, sync_factory):
     assert b.pull()["action"] == "pulled"
     row = [r for r in b.store.overview() if r["name"] == "測試-手機盤點款"][0]
     assert row["stock"] == 3
+
+
+def test_startup_sync_always_takes_cloud_latest_without_asking(gh, sync_factory):
+    """開程式時預設直接下載雲端最新（本機有未上傳變更也一樣，舊版本會先備份）。"""
+    a = sync_factory("a", "PC-A")
+    a.store.create_sku("A-商品")
+    a.push("first")
+
+    b = sync_factory("b", "PC-B", db_name="b.db")
+    b.pull()
+    b.store.create_sku("B-本機未上傳")
+    a.store.create_sku("A-雲端最新")
+    a.push("A 再上傳")
+
+    rep = b.startup_sync()                      # 不帶參數 → 預設 force_pull
+    assert rep["pull"]["action"] == "pulled"
+    names = [r["name"] for r in b.store.overview()]
+    assert "A-雲端最新" in names and "B-本機未上傳" not in names
+    # 舊的本機版本有先備份（backups/*_before_pull.db）
+    bdir = os.path.join(os.path.dirname(os.path.abspath(b.store.db_path)), "backups")
+    assert any("before_pull" in f for f in os.listdir(bdir))

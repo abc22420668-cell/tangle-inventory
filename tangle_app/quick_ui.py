@@ -86,6 +86,60 @@ class AdjustStockDialog(BaseDialog):
         self.destroy()
 
 
+class QtyDialog(BaseDialog):
+    """把 SKU 拖到右邊後，問這次要加入幾個。"""
+
+    def __init__(self, master, row: dict):
+        super().__init__(master, "加入訂單：輸入數量", "380x210")
+        self.row = row
+        self.make_footer()
+        ttk.Label(self, padding=(14, 12, 14, 0), text=row["name"],
+                  font=(FONT, 11, "bold")).pack(anchor="w")
+        ttk.Label(self, padding=(14, 0), foreground="#555",
+                  text=f"系列：{row['series'] or '—'}｜現有 {row['stock']}｜可用 {row['available']}"
+                  ).pack(anchor="w")
+        frm = ttk.Frame(self, padding=(14, 10))
+        frm.pack(fill="x")
+        ttk.Label(frm, text="數量").pack(side="left")
+        self.qty_var = tk.StringVar(value="1")
+        sp = ttk.Spinbox(frm, from_=1, to=99999, textvariable=self.qty_var, width=6)
+        sp.pack(side="left", padx=6)
+        sp.focus_set()
+        sp.select_range(0, "end")
+        self.hint_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.hint_var, foreground="#0f766e", padding=(14, 0)).pack(anchor="w")
+        self.qty_var.trace_add("write", lambda *_: self._hint())
+        self._hint()
+        ttk.Button(self.footer, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(self.footer, text="加入訂單", command=self._ok).pack(side="right", padx=8)
+        self.bind("<Return>", lambda e: self._ok())
+
+    def _hint(self):
+        try:
+            q = int(str(self.qty_var.get()).strip())
+        except ValueError:
+            self.hint_var.set("請輸入整數")
+            return
+        if q <= 0:
+            self.hint_var.set("要大於 0")
+        elif q <= int(self.row["available"]):
+            self.hint_var.set(f"可用足夠（剩 {int(self.row['available']) - q}）")
+        else:
+            self.hint_var.set(f"⚠ 超過可用庫存（可用只有 {self.row['available']}）")
+
+    def _ok(self):
+        try:
+            q = int(str(self.qty_var.get()).strip())
+        except ValueError:
+            messagebox.showinfo("數量", "請輸入整數。", parent=self)
+            return
+        if q <= 0:
+            messagebox.showinfo("數量", "數量要大於 0。", parent=self)
+            return
+        self.result = {"qty": q}
+        self.destroy()
+
+
 class QuickFrame(ttk.Frame):
     """簡易版主畫面（左右兩欄）。"""
 
@@ -105,6 +159,9 @@ class QuickFrame(ttk.Frame):
         pw.add(left, weight=1)
         pw.add(right, weight=1)
         self.pw = pw
+        self._right = right
+        self._drag = None
+        self._drag_tip = None
         self._build_stock(left)
         self._build_orders(right)
         self.refresh()
@@ -150,30 +207,50 @@ class QuickFrame(ttk.Frame):
         bar.pack(fill="x")
         ttk.Label(bar, text="搜尋", style="Quick.TLabel").pack(side="left")
         self.search_var = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.search_var, width=8).pack(side="left", padx=2)
+        ttk.Entry(bar, textvariable=self.search_var, width=6).pack(side="left", padx=2)
         self.search_var.trace_add("write", lambda *_: self.refresh_stock())
+        ttk.Label(bar, text="品牌", style="Quick.TLabel").pack(side="left", padx=(2, 0))
+        self.f_brand_var = tk.StringVar(value="全部")
+        self.f_brand_cb = ttk.Combobox(bar, textvariable=self.f_brand_var, state="readonly", width=7,
+                                       values=["全部"])
+        self.f_brand_cb.pack(side="left", padx=2)
+        self.f_brand_cb.bind("<<ComboboxSelected>>", lambda e: self._on_filter_brand())
+        ttk.Label(bar, text="系列", style="Quick.TLabel").pack(side="left")
+        self.f_series_var = tk.StringVar(value="全部")
+        self.f_series_cb = ttk.Combobox(bar, textvariable=self.f_series_var, state="readonly", width=8,
+                                        values=["全部"])
+        self.f_series_cb.pack(side="left", padx=2)
+        self.f_series_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_stock())
+
+        bar2 = ttk.Frame(box)
+        bar2.pack(fill="x")
         self.filter_var = tk.StringVar(value="全部")
-        cb = ttk.Combobox(bar, textvariable=self.filter_var, state="readonly", width=7,
+        cb = ttk.Combobox(bar2, textvariable=self.filter_var, state="readonly", width=7,
                           values=["全部", "未盤點", "已盤點", "缺貨0"])
-        cb.pack(side="left", padx=2)
+        cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_stock())
-        ttk.Button(bar, text="調整數量…", style="Quick.TButton",
-                   command=self.act_adjust).pack(side="left", padx=2)
+        ttk.Button(bar2, text="調整數量…", style="Quick.TButton",
+                   command=self.act_adjust).pack(side="left", padx=3)
         self.stock_sum = tk.StringVar()
         ttk.Label(box, textvariable=self.stock_sum, foreground="#0f766e",
                   style="Quick.TLabel").pack(anchor="w")
-
         cols = [("pic", "圖", 34, "center"), ("name", "SKU", 110, "w"), ("series", "系列", 48, "w"),
                 ("stock", "現有", 34, "center"), ("avail", "可用", 34, "center"),
                 ("date", "最近盤點", 56, "center")]
         self.stock_table = _compact(DataTable(box, cols, height=14, show_tree=True))
         self.stock_table.pack(fill="both", expand=True, pady=(1, 0))
         self.stock_table.enable_gestures(on_double=lambda r: self.act_adjust())
+        # 拖曳：左鍵按住庫存列的 SKU → 拖到右邊欄放開 → 問數量後加入目前訂單
+        self.stock_table.tree.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.stock_table.tree.bind("<B1-Motion>", self._drag_move, add="+")
+        self.stock_table.tree.bind("<ButtonRelease-1>", self._drag_end, add="+")
 
     def refresh_stock(self):
         rows = Q.stock_rows(self.store)
+        self._skus = rows
         kw = self.search_var.get().strip().lower()
         flt = self.filter_var.get()
+        fb, fs = self.f_brand_var.get(), self.f_series_var.get()
         out = []
         n_zero = n_unc = 0
         for r in rows:
@@ -183,6 +260,10 @@ class QuickFrame(ttk.Frame):
                 n_unc += 1
             if kw and kw not in r["name"].lower() and kw not in r["code"].lower() \
                     and kw not in (r["barcodes"] or "").lower():
+                continue
+            if fb != "全部" and (r["brand"] or "") != fb:
+                continue
+            if fs != "全部" and (r["series"] or "") != fs:
                 continue
             if flt == "未盤點" and r["counted"]:
                 continue
@@ -207,6 +288,28 @@ class QuickFrame(ttk.Frame):
                         "image_url": r["image_url"], "tags": tuple(tags)})
         self.stock_table.set_rows(out, image_resolver=lambda r: self.win.photo(r["image_url"], SMALL_THUMB))
         self.stock_sum.set(f"共 {len(rows)} SKU｜未盤點 {n_unc}｜庫存0：{n_zero}")
+
+    def _load_filter_options(self):
+        """左欄的「品牌」「系列」下拉：品牌全部 → 系列列出所有系列；選了品牌 → 只列該品牌的系列。"""
+        rows = self._skus or Q.stock_rows(self.store)
+        brands = sorted({r["brand"] for r in rows if r["brand"]}, key=lambda b: (b != "Tangle", b))
+        vals = ["全部"] + brands
+        self.f_brand_cb["values"] = vals
+        if self.f_brand_var.get() not in vals:
+            self.f_brand_var.set("全部")
+        self._on_filter_brand(keep_series=True)
+
+    def _on_filter_brand(self, keep_series: bool = False):
+        b = self.f_brand_var.get()
+        rows = self._skus or Q.stock_rows(self.store)
+        series = sorted({r["series"] for r in rows
+                         if r["series"] and (b == "全部" or (r["brand"] or "") == b)})
+        vals = ["全部"] + series
+        self.f_series_cb["values"] = vals
+        if not keep_series or self.f_series_var.get() not in vals:
+            self.f_series_var.set("全部")
+        if not keep_series:
+            self.refresh_stock()
 
     def act_adjust(self):
         row = self.stock_table.selected()
@@ -235,6 +338,14 @@ class QuickFrame(ttk.Frame):
 
     # ---------------------------------------------------------------- 右欄：出庫
     def _build_orders(self, parent):
+        sbar = ttk.Frame(parent, padding=(4, 2, 4, 0))
+        sbar.pack(fill="x")
+        self.save_var = tk.StringVar(value="")
+        ttk.Label(sbar, textvariable=self.save_var, foreground="#666",
+                  style="Quick.TLabel").pack(side="left")
+        self.btn_save = ttk.Button(sbar, text="保存（上傳雲端）", style="Quick.TButton",
+                                   command=self.act_save)
+        self.btn_save.pack(side="right")
         nb = ttk.Notebook(parent, style="Quick.TNotebook")
         nb.pack(fill="both", expand=True)
         self.nb = nb
@@ -359,6 +470,8 @@ class QuickFrame(ttk.Frame):
     def refresh(self):
         self.head_var.set(f"{datetime.now().strftime('%m-%d %H:%M')}｜待寄出 "
                           f"{Q.ship_summary(self.store)['orders']} 張")
+        self._skus = Q.stock_rows(self.store)
+        self._load_filter_options()
         self.refresh_stock()
         self.refresh_orders()
         self.refresh_summary()
@@ -476,6 +589,114 @@ class QuickFrame(ttk.Frame):
              "qty": f"{int(r['qty']):+d}", "note": r["note"] or ""}
             for i, r in enumerate(Q.adjust_log(self.store))])
 
+    # ---------------------------------------------------------------- 保存
+    def act_save(self):
+        """按下「保存」：把資料庫上傳到雲端，成功跳「資料已保存」。"""
+        cloud = getattr(self.win, "cloud", None)
+        if cloud is None or not cloud.enabled:
+            messagebox.showinfo("保存", "尚未啟用雲端同步（完整版 → 設定 → 雲端同步設定）。", parent=self.win)
+            return
+        if cloud.readonly:
+            messagebox.showinfo("保存", "目前是唯讀模式（其他電腦正在編輯），這台不能上傳。", parent=self.win)
+            return
+        self.btn_save.state(["disabled"])
+        self.save_var.set("正在上傳…")
+        self.win.status_var.set("正在上傳到雲端…")
+
+        def done(rep):
+            self.win.after(0, lambda: self._after_save(rep))
+
+        cloud.push_async("sync: 簡易版手動保存", on_done=done)
+
+    def _after_save(self, rep):
+        try:
+            self.btn_save.state(["!disabled"])
+        except Exception:  # noqa: BLE001
+            pass
+        act = (rep or {}).get("action")
+        if act == "pushed":
+            t = datetime.now().strftime("%H:%M:%S")
+            self.save_var.set(f"已保存 {t}")
+            self.win.status_var.set(f"已保存到雲端（commit {rep.get('commit', '')}）")
+            messagebox.showinfo("資料已保存", f"資料已上傳到雲端（{t}）。", parent=self.win)
+        elif act == "conflict":
+            self.save_var.set("上傳衝突")
+            messagebox.showwarning(
+                "保存失敗", "雲端剛被其他電腦更新，這次沒有上傳。\n"
+                "請重新開啟程式（會先下載雲端最新版）再試。", parent=self.win)
+        else:
+            self.save_var.set("保存失敗")
+            messagebox.showwarning("保存失敗", f"上傳失敗：{rep.get('reason') or act}", parent=self.win)
+
+    # ---------------------------------------------------------------- 拖曳 SKU 到右欄
+    def _drag_start(self, event):
+        self._drag = None
+        iid = self.stock_table.tree.identify_row(event.y)
+        row = self.stock_table.row(iid) if iid else None
+        if row:
+            self._drag = {"row": row, "x": event.x_root, "y": event.y_root, "moved": False}
+
+    def _drag_move(self, event):
+        d = self._drag
+        if not d:
+            return
+        if not d["moved"] and abs(event.x_root - d["x"]) + abs(event.y_root - d["y"]) < 8:
+            return
+        d["moved"] = True
+        if self._drag_tip is None:
+            self._drag_tip = tk.Toplevel(self)
+            self._drag_tip.overrideredirect(True)
+            try:
+                self._drag_tip.attributes("-topmost", True)
+            except Exception:  # noqa: BLE001
+                pass
+            ttk.Label(self._drag_tip, text=f"{d['row']['name']} → 右邊加入訂單",
+                      style="Quick.TLabel", background="#0f766e", foreground="white",
+                      padding=(6, 2)).pack()
+        self._drag_tip.geometry(f"+{event.x_root + 14}+{event.y_root + 14}")
+
+    def _inside_right(self, widget) -> bool:
+        w = widget
+        while w is not None and w is not self and w is not self.win:
+            if w is self._right:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def _over_right(self, x_root: int, y_root: int) -> bool:
+        """滑鼠放開的位置是不是在右邊欄（用座標判斷，比 winfo_containing 準）。"""
+        try:
+            rx, ry = self._right.winfo_rootx(), self._right.winfo_rooty()
+            rw, rh = self._right.winfo_width(), self._right.winfo_height()
+        except Exception:  # noqa: BLE001
+            return False
+        return rx <= x_root <= rx + rw and ry <= y_root <= ry + rh
+
+    def _drag_end(self, event):
+        d, tip = self._drag, self._drag_tip
+        self._drag, self._drag_tip = None, None
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        if not d or not d["moved"]:
+            return
+        if not self._over_right(event.x_root, event.y_root):
+            self.win.status_var.set("已取消拖曳（要放到右邊欄才會加入訂單）")
+            return
+        if self._cur is None:
+            messagebox.showinfo("加入訂單",
+                                f"要把「{d['row']['name']}」加入訂單，請先在右邊輸入訂單號並按「開始訂單」。",
+                                parent=self.win)
+            return
+        row = d["row"]
+        info = next((r for r in self._skus if r["id"] == row["id"]), row)
+        res = QtyDialog(self.win, info).show()
+        if not res:
+            return
+        self._add_to_current(info["id"], info["name"], int(res["qty"]))
+
     # ---------------------------------------------------------------- 出庫單操作
     def _sku_id_by_name(self, name: str) -> int | None:
         row = self.store.conn.execute("SELECT id FROM sku WHERE name=?", (name.strip(),)).fetchone()
@@ -541,8 +762,31 @@ class QuickFrame(ttk.Frame):
         self.win.status_var.set(f"訂單 {no} 已完成（{row['n']} 個 SKU／{row['q']} 件）。"
                                 "可以輸入下一張訂單號，或到③總單／寄出")
 
+    def _add_to_current(self, sku_id: int, name: str, qty: int) -> bool:
+        """把 SKU＋數量加進「編輯中」的那張訂單（佔用可用庫存）。"""
+        if self._cur is None:
+            messagebox.showinfo("增加 SKU", "請先輸入訂單號並按「開始訂單」。", parent=self.win)
+            return False
+        info = next((r for r in self._skus if r["id"] == sku_id), None)
+        avail = int(info["available"]) if info else 0
+        if qty > avail and not messagebox.askyesno(
+                "可用庫存不足",
+                f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出 {info['pending']}）。\n"
+                f"仍要加入 {qty} 件嗎？", parent=self.win):
+            return False
+        try:
+            Q.add_line(self.store, self._cur["id"], sku_id, qty)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("無法加入", str(exc), parent=self.win)
+            return False
+        self.win._mutated("sync: 簡易版出庫單")
+        self.win.status_var.set(
+            f"已加入：訂單 {self._cur['order_no']}｜{name} × {qty}。"
+            "可再拖曳或選下一個 SKU，或按「完成訂單」")
+        return True
+
     def act_add_line(self):
-        """＋ 增加 SKU：把目前選的 品牌→系列→SKU ＋數量 加進「編輯中」的那張訂單（佔用可用庫存）。"""
+        """＋ 增加 SKU：把目前選的 品牌→系列→SKU ＋數量 加進「編輯中」的那張訂單。"""
         if self._cur is None:
             messagebox.showinfo("增加 SKU", "請先輸入訂單號並按「開始訂單」。", parent=self.win)
             return
@@ -550,28 +794,14 @@ class QuickFrame(ttk.Frame):
         name = self._sku_map.get(short, "")
         sku_id = self._sku_id_by_name(name) if name else None
         if sku_id is None:
-            messagebox.showinfo("SKU", "請先選 品牌 → 系列 → SKU。", parent=self.win)
+            messagebox.showinfo("SKU", "請先選 品牌 → 系列 → SKU（或直接從左邊拖曳 SKU 過來）。",
+                                parent=self.win)
             return
         qty = self._qty()
         if qty is None:
             return
-        info = next((r for r in self._skus if r["id"] == sku_id), None)
-        avail = info["available"] if info else 0
-        if qty > avail and not messagebox.askyesno(
-                "可用庫存不足",
-                f"{name} 可用庫存只有 {avail} 件（現有 {info['stock']}、待出 {info['pending']}）。\n"
-                f"仍要加入 {qty} 件嗎？", parent=self.win):
-            return
-        try:
-            Q.add_line(self.store, self._cur["id"], sku_id, qty)
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showwarning("無法加入", str(exc), parent=self.win)
-            return
-        self.qty_var.set("1")
-        self.win._mutated("sync: 簡易版出庫單")
-        self.win.status_var.set(
-            f"已加入：訂單 {self._cur['order_no']}｜{name} × {qty}。"
-            "可再選下一個 SKU 按「＋ 增加 SKU」，或按「完成訂單」")
+        if self._add_to_current(sku_id, name, qty):
+            self.qty_var.set("1")
 
     def _sel_line(self) -> dict | None:
         row = self.qo_table.selected()

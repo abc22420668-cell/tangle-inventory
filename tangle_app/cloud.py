@@ -567,13 +567,16 @@ class CloudSync:
         threading.Thread(target=work, daemon=True).start()
         return True
 
-    def startup_sync(self) -> dict:
-        """開程式時：先下載遠端最新，再取得編輯鎖。"""
+    def startup_sync(self, force_pull: bool = True) -> dict:
+        """開程式時：先下載遠端最新，再取得編輯鎖。
+
+        force_pull=True（預設）：一開啟就直接用雲端最新版，不詢問（本機舊版會先備份到 backups/）。
+        """
         if not self.enabled:
             return {"action": "disabled"}
         out = {}
         try:
-            out["pull"] = self.pull()
+            out["pull"] = self.pull(force=force_pull)
         except Exception as exc:
             self.last_error = str(exc)
             out["pull"] = {"action": "error", "reason": str(exc)}
