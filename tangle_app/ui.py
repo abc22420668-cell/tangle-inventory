@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 
+from . import backup as backup_mod
 from . import dialogs, excelio
 from .version import APP_TITLE, APP_VERSION, MOBILE_APP_URL
 from .db import now_str
@@ -236,6 +237,7 @@ class MainWindow(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.set_mode("simple")     # 啟動一律先開簡易版（乾淨的單頁），可切換完整版
         self.after(400, self._startup_sync)
+        self.after(2500, self._auto_backup)
         self.start_image_prefetch()
         self.after(700, self._poll_images)
         self.after(4000, lambda: self.act_check_update(silent=True))
@@ -828,8 +830,19 @@ class MainWindow(tk.Tk):
         if rep.get("processed"):
             self._after_mobile_check(rep)
 
+    def _auto_backup(self):
+        r"""每天自動備份資料庫一次（保留最近 10 天）→ Documents\Tangle備份\每日自動備份。"""
+        try:
+            rep = backup_mod.daily_backup(self.db_path)
+        except Exception as exc:  # noqa: BLE001
+            self.status_var.set(f"自動備份失敗：{exc}")
+            return
+        if rep.get("created"):
+            self.status_var.set(f"已自動備份資料庫：{rep['path']}（保留最近 10 天）")
+
     def _poll_mobile(self):
         cloud = getattr(self, "cloud", None)
+        self._auto_backup()          # 一天一份；已做過就跳過（很省）
         if cloud and cloud.enabled and not cloud.readonly:
             cloud.sync_mobile_async(
                 on_done=lambda rep: self.after(0, lambda: self._after_mobile_poll(rep)))
@@ -1635,6 +1648,7 @@ class MainWindow(tk.Tk):
 
     def _after_startup(self, rep):
         self.refresh_all()
+        self._auto_backup()
         self._refresh_cloud_status()
         cloud = self.cloud
         pull = rep.get("pull", {}) or {}
